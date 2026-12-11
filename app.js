@@ -154,6 +154,12 @@ function setupEventListeners() {
         }
     });
 
+    // *** NEW: live smart-entry preview as the user types ***
+    const quickTaskInput = document.getElementById('quickTaskInput');
+    if (quickTaskInput) {
+        quickTaskInput.addEventListener('input', updateQuickEntryPreview);
+    }
+
     document.getElementById('pinInput').addEventListener('keypress', function(e) {
         if (e.key === 'Enter') {
             verifyPin();
@@ -543,39 +549,460 @@ if (quickInput) {
     };
 }
 
+// ===========================================================================
+// *** NEW: QUICK ENTRY + SMART ENTRY LOGIC ***
+// ===========================================================================
+// The quick bar understands natural-language shortcuts and returns a fully
+// populated task. Everything is parsed client-side by parseQuickEntry().
+
+const QUICK_ENTRY_SYNTAX_HINT =
+    'Smart entry: "tomorrow 5pm" \u00b7 "in 2 hours" \u00b7 "dec 25" \u00b7 !high \u00b7 #tag \u00b7 @office \u00b7 "every week" \u00b7 Parent > subtask';
+
+// Keyword -> category inference when no explicit @category was given
+const SMART_CATEGORY_KEYWORDS = {
+    office: /\b(meeting|report|call|email|client|deadline|presentation|standup|deploy|invoice|proposal|interview|boss|office|project|sprint|review|payroll|stakeholder|presentation|colleague)\b/i,
+    personal: /\b(buy|grocery|groceries|doctor|dentist|gym|birthday|gift|clean|laundry|rent|bank|haircut|medicine|pickup|drop-off|dropoff|family|mom|dad|mother|father|wife|husband|kids|children|pet|vet|travel|flight|hotel|cook|dinner|lunch)\b/i
+};
+
+const SMART_URGENT_WORDS = /\b(asap|urgent|immediately|critical)\b/i;
+
+const WEEKDAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+
+function startOfToday() {
+    const n = new Date();
+    return new Date(n.getFullYear(), n.getMonth(), n.getDate());
+}
+
+/** Expand 'mon'/'tue'/'thu'... to a full lowercase weekday name. */
+function expandWeekday(token) {
+    const t = token.toLowerCase();
+    const map = { sun: 'sunday', mon: 'monday', tue: 'tuesday', tues: 'tuesday',
+                  wed: 'wednesday', thu: 'thursday', thur: 'thursday', thurs: 'thursday',
+                  fri: 'friday', sat: 'saturday' };
+    return map[t] || t;
+}
+
+/** Month prefix ('jan', 'sept', ...) -> 0-based month index, or -1. */
+function monthIndexFromPrefix(prefix) {
+    const months = ['january', 'february', 'march', 'april', 'may', 'june',
+                    'july', 'august', 'september', 'october', 'november', 'december'];
+    const p = prefix.toLowerCase();
+    return months.findIndex(m => m.startsWith(p));
+}
+
+/** Find an existing task to attach a "Parent > child" subtask to. */
+function findParentTask(name) {
+    const q = name.toLowerCase().trim();
+    if (!q) return null;
+    const pending = tasks.filter(t => !t.completed);
+    return pending.find(t => (t.title || '').toLowerCase() === q)
+        || pending.find(t => (t.title || '').toLowerCase().includes(q))
+        || tasks.find(t => (t.title || '').toLowerCase() === q)
+        || null;
+}
+
+/**
+ * Parse quick-entry text into a task payload.
+ *
+ * Supported syntax (all optional, combinable):
+ *   Dates    today, tomorrow, tmr, tonight, eod, this weekend, next week,
+ *            monday..sunday, "next monday", dec 25 / 25 dec / 2026-12-25 /
+ *            25/12/2026, "in 3 days", "in 2 hours"
+ *   Times    5pm, 5:30pm, 17:30, "at 9am"  (time-only defaults to the next
+ *            occurrence: today if still ahead, otherwise tomorrow)
+ *   Priority !urgent !high !medium !low !asap !p1..!p4  (smart fallback:
+ *            the words asap/urgent/immediately/critical imply urgent)
+ *   Tags     #work #home
+ *   Category @office @personal @misc   (smart fallback: keyword inference)
+ *   Repeat   "every day|week|month|year" or "every monday"
+ *   Subtask  "Parent task title > my new subtask"
+ *
+ * @param {string} raw
+ * @returns {{title:string, dueDate:string|null, priority:string|null,
+ *            category:string|null, tags:string[], repeat:boolean,
+ *            repeatFrequency:string|null, parentId:string|null,
+ *            parentTitle:string|null, inferredPriority:boolean,
+ *            inferredCategory:boolean}}
+ */
+function parseQuickEntry(raw) {
+    const result = {
+        title: '',
+        dueDate: null,
+        priority: null,
+        category: null,
+        tags: [],
+        repeat: false,
+        repeatFrequency: null,
+        parentId: null,
+        parentTitle: null,
+        inferredPriority: false,
+        inferredCategory: false
+    };
+    if (!raw || !String(raw).trim()) return result;
+
+    let text = String(raw).trim();
+
+    // --- 1) Subtask syntax: "Parent > child" (only when the left side matches
+    // an existing task; otherwise the text is kept verbatim) ---
+    const gtIdx = text.indexOf('>');
+    if (gtIdx > 0) {
+        const left = text.slice(0, gtIdx).trim();
+        const right = text.slice(gtIdx + 1).trim();
+        if (left && right) {
+            const parent = findParentTask(left);
+            if (parent) {
+                result.parentId = parent.id;
+                result.parentTitle = parent.title;
+                text = right;
+            }
+        }
+    }
+
+    // --- 2) Tags: #tag ---
+    text = text.replace(/#[\p{L}\p{N}_-]+/gu, m => {
+        const tag = m.slice(1);
+        if (tag) result.tags.push(tag);
+        return ' ';
+    });
+
+    // --- 3) Category: @office / @personal / @misc ---
+    // Anchored to a word start so an email like "john@office" is untouched.
+    text = text.replace(/(^|\s)@(office|personal|misc)\b/gi, (m, space, cat) => {
+        result.category = cat.toLowerCase();
+        return space;
+    });
+
+    // --- 4) Explicit priority: !high etc. (anchored to a word start) ---
+    text = text.replace(/(^|\s)!(urgent|high|medium|low|asap|p[1-4])\b/gi, (m, space, p) => {
+        p = p.toLowerCase();
+        const map = { asap: 'urgent', p1: 'urgent', p2: 'high', p3: 'medium', p4: 'low' };
+        result.priority = map[p] || p;
+        return space;
+    });
+
+    // --- 5) Repeat: "every day|week|month|year" / "every <weekday>" ---
+    // For "every <weekday>" the weekday is remembered so it can also become
+    // the FIRST due date (the token itself is stripped from the title).
+    let repeatWeekdayTarget = null;
+    const repeatMatch = /\bevery\s+(day|week|month|year|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/i.exec(text);
+    if (repeatMatch) {
+        const token = repeatMatch[1].toLowerCase();
+        result.repeat = true;
+        if (token === 'day') result.repeatFrequency = 'daily';
+        else if (token === 'week') result.repeatFrequency = 'weekly';
+        else if (token === 'month') result.repeatFrequency = 'monthly';
+        else if (token === 'year') result.repeatFrequency = 'yearly';
+        else {
+            result.repeatFrequency = 'weekly'; // "every <weekday>" = weekly
+            repeatWeekdayTarget = WEEKDAY_NAMES.indexOf(token);
+        }
+        text = text.replace(repeatMatch[0], ' ');
+    }
+
+    // --- 6) Time extraction ---
+    let time = null;          // 'HH:MM' explicit clock time
+    let relativeTime = null;  // 'HH:MM' derived from "in N hours/minutes"
+
+    let m = /\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i.exec(text);
+    if (m) {
+        let h = parseInt(m[1], 10);
+        const mm = m[2] ? parseInt(m[2], 10) : 0;
+        const mer = m[3].toLowerCase();
+        if (mer === 'pm' && h < 12) h += 12;
+        if (mer === 'am' && h === 12) h = 0;
+        if (h >= 0 && h <= 23 && mm <= 59) time = `${pad2(h)}:${pad2(mm)}`;
+        text = text.replace(m[0], ' ');
+    } else {
+        m = /\b(?:at\s+)?([01]?\d|2[0-3]):([0-5]\d)\b/.exec(text);
+        if (m) {
+            time = `${pad2(parseInt(m[1], 10))}:${m[2]}`;
+            text = text.replace(m[0], ' ');
+        }
+    }
+
+    // --- 7) Date extraction (first match wins) ---
+    let date = null;          // local Date (midnight unless relative time)
+    let defaultTime = null;   // time implied by the phrase (tonight/eod/...)
+
+    // 7a) ISO: 2026-12-25
+    m = /\b(\d{4})-(\d{2})-(\d{2})\b/.exec(text);
+    if (m) {
+        const d = new Date(+m[1], +m[2] - 1, +m[3]);
+        if (!isNaN(d.getTime()) && d.getMonth() === +m[2] - 1) {
+            date = d;
+            text = text.replace(m[0], ' ');
+        }
+    }
+
+    // 7b) Day-first: 25/12/2026 (Nepal convention: DD/MM/YYYY)
+    if (!date) {
+        m = /\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/.exec(text);
+        if (m) {
+            const d = new Date(+m[3], +m[2] - 1, +m[1]);
+            if (!isNaN(d.getTime()) && d.getMonth() === +m[2] - 1 && d.getDate() === +m[1]) {
+                date = d;
+                text = text.replace(m[0], ' ');
+            }
+        }
+    }
+
+    // 7c) Relative: "in 3 days", "in 2 hours", "in 30 minutes"
+    if (!date) {
+        m = /\bin\s+(\d{1,4})\s+(minute|hour|day|week|month)s?\b/i.exec(text);
+        if (m) {
+            const n = parseInt(m[1], 10);
+            const unit = m[2].toLowerCase();
+            const d = new Date();
+            if (unit === 'minute') d.setMinutes(d.getMinutes() + n);
+            else if (unit === 'hour') d.setHours(d.getHours() + n);
+            else if (unit === 'day') d.setDate(d.getDate() + n);
+            else if (unit === 'week') d.setDate(d.getDate() + 7 * n);
+            else d.setMonth(d.getMonth() + n);
+            if (unit === 'minute' || unit === 'hour') {
+                relativeTime = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+            }
+            date = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+            text = text.replace(m[0], ' ');
+        }
+    }
+
+    // 7d) Named phrases
+    if (!date) {
+        const phrases = [
+            [/\btonight\b/i, () => { defaultTime = '20:00'; return startOfToday(); }],
+            [/\b(?:end\s+of\s+(?:the\s+)?day|eod)\b/i, () => { defaultTime = '17:00'; return startOfToday(); }],
+            [/\btoday\b/i, () => startOfToday()],
+            [/\b(?:tomorrow|tmr)\b/i, () => { const d = startOfToday(); d.setDate(d.getDate() + 1); return d; }],
+            [/\bthis\s+weekend\b/i, () => {
+                const d = startOfToday();
+                d.setDate(d.getDate() + ((6 - d.getDay() + 7) % 7)); // coming Saturday
+                defaultTime = '10:00';
+                return d;
+            }],
+            [/\bnext\s+week\b/i, () => { const d = startOfToday(); d.setDate(d.getDate() + 7); return d; }]
+        ];
+        for (const [re, fn] of phrases) {
+            const mm = re.exec(text);
+            if (mm) {
+                date = fn();
+                text = text.replace(mm[0], ' ');
+                break;
+            }
+        }
+    }
+
+    // 7e) Weekday names: "friday", "next monday" — or the weekday remembered
+    // from "every <weekday>" above.
+    if (!date && repeatWeekdayTarget !== null) {
+        const d = startOfToday();
+        const diff = (repeatWeekdayTarget - d.getDay() + 7) % 7;
+        d.setDate(d.getDate() + diff);
+        date = d;
+    }
+    if (!date) {
+        m = /\b(next\s+)?(sunday|monday|tuesday|wednesday|thursday|friday|saturday|sun|mon|tues?|weds?|thur?s?|fri|sat)\b/i.exec(text);
+        if (m) {
+            const isNext = !!m[1];
+            const target = WEEKDAY_NAMES.indexOf(expandWeekday(m[2]));
+            if (target >= 0) {
+                const d = startOfToday();
+                let diff = (target - d.getDay() + 7) % 7;
+                if (diff === 0 && isNext) diff = 7;
+                d.setDate(d.getDate() + diff);
+                date = d;
+                text = text.replace(m[0], ' ');
+            }
+        }
+    }
+
+    // 7f) Month-name dates: "dec 25", "dec 25 2027", "25 dec"
+    if (!date) {
+        m = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:\s+(\d{4}))?\b/i.exec(text);
+        if (m) {
+            const mo = monthIndexFromPrefix(m[1]);
+            const day = parseInt(m[2], 10);
+            if (mo >= 0 && day >= 1 && day <= 31) {
+                let year = m[3] ? parseInt(m[3], 10) : new Date().getFullYear();
+                let d = new Date(year, mo, day);
+                if (!isNaN(d.getTime()) && d.getMonth() === mo) {
+                    if (!m[3] && d < startOfToday()) d = new Date(year + 1, mo, day);
+                    date = d;
+                    text = text.replace(m[0], ' ');
+                }
+            }
+        }
+    }
+    if (!date) {
+        m = /\b(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i.exec(text);
+        if (m) {
+            const mo = monthIndexFromPrefix(m[2]);
+            const day = parseInt(m[1], 10);
+            if (mo >= 0 && day >= 1 && day <= 31) {
+                let year = new Date().getFullYear();
+                let d = new Date(year, mo, day);
+                if (!isNaN(d.getTime()) && d.getMonth() === mo) {
+                    if (d < startOfToday()) d = new Date(year + 1, mo, day);
+                    date = d;
+                    text = text.replace(m[0], ' ');
+                }
+            }
+        }
+    }
+
+    // --- 8) Compose the due date (always AD 'YYYY-MM-DDTHH:mm') ---
+    if (date) {
+        const t = time || relativeTime || defaultTime || '09:00';
+        result.dueDate =
+            `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${t}`;
+    } else if (time) {
+        // Time only ("5pm"): today if it is still ahead, otherwise tomorrow
+        const d = startOfToday();
+        const [hh, mm] = time.split(':').map(Number);
+        const candidate = new Date(d.getFullYear(), d.getMonth(), d.getDate(), hh, mm);
+        if (candidate <= new Date()) d.setDate(d.getDate() + 1);
+        result.dueDate =
+            `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${time}`;
+    }
+
+    // --- 9) Smart priority fallback (words stay in the title) ---
+    if (!result.priority && SMART_URGENT_WORDS.test(text)) {
+        result.priority = 'urgent';
+        result.inferredPriority = true;
+    }
+
+    // --- 10) Smart category fallback ---
+    if (!result.category) {
+        if (SMART_CATEGORY_KEYWORDS.office.test(text)) {
+            result.category = 'office';
+            result.inferredCategory = true;
+        } else if (SMART_CATEGORY_KEYWORDS.personal.test(text)) {
+            result.category = 'personal';
+            result.inferredCategory = true;
+        }
+    }
+
+    // --- 11) Clean up the remaining title ---
+    result.title = text
+        .replace(/\s+/g, ' ')
+        .replace(/^[\s:,_\-\u2013\u2014|]+/, '')
+        .replace(/[\s:,_\-\u2013\u2014|]+$/, '')
+        .trim();
+
+    return result;
+}
+
+/** Live preview chips under the quick bar (shows how text will be parsed). */
+function updateQuickEntryPreview() {
+    const input = document.getElementById('quickTaskInput');
+    const preview = document.getElementById('quickEntryPreview');
+    if (!input || !preview) return;
+
+    const raw = input.value.trim();
+    if (!raw) {
+        preview.innerHTML = '';
+        return;
+    }
+
+    const p = parseQuickEntry(raw);
+    const chips = [];
+
+    chips.push(`<span class="qchip qchip-title">${escapeHtml(p.title || '\u2026')}</span>`);
+
+    if (p.dueDate) {
+        chips.push(`<span class="qchip qchip-date"><i class="fas fa-calendar-day"></i> ${escapeHtml(formatDateDisplay(p.dueDate))}</span>`);
+    }
+    if (p.priority) {
+        chips.push(`<span class="qchip qchip-priority"><i class="fas fa-flag"></i> ${capitalize(p.priority)}${p.inferredPriority ? ' \u00b7 smart' : ''}</span>`);
+    }
+    if (p.category) {
+        chips.push(`<span class="qchip qchip-category"><i class="fas fa-folder"></i> ${capitalize(p.category)}${p.inferredCategory ? ' \u00b7 smart' : ''}</span>`);
+    }
+    if (p.tags.length) {
+        chips.push(`<span class="qchip qchip-tag"><i class="fas fa-tag"></i> ${escapeHtml(p.tags.map(t => '#' + t).join(' '))}</span>`);
+    }
+    if (p.repeat) {
+        chips.push(`<span class="qchip qchip-repeat"><i class="fas fa-redo"></i> ${capitalize(p.repeatFrequency)}</span>`);
+    }
+    if (p.parentTitle) {
+        chips.push(`<span class="qchip qchip-parent"><i class="fas fa-level-up-alt"></i> Under: ${escapeHtml(p.parentTitle)}</span>`);
+    }
+
+    if (chips.length === 1 && !p.dueDate && !p.priority && !p.category &&
+        !p.tags.length && !p.repeat && !p.parentTitle) {
+        // Nothing smart detected yet — show the syntax tip instead
+        preview.innerHTML = `<span class="qchip qchip-hint">${QUICK_ENTRY_SYNTAX_HINT}</span>`;
+    } else {
+        preview.innerHTML = chips.join('');
+    }
+}
+
 // Task Management
 async function quickAddTask() {
     const input = document.getElementById('quickTaskInput');
-    const title = input.value.trim();
+    const raw = input.value.trim();
     
-    if (!title) return;
+    if (!raw) return;
+    
+    // *** NEW: smart entry — parse dates, times, priority, tags, category,
+    // repeat and "Parent > subtask" out of the text ***
+    const parsed = parseQuickEntry(raw);
+    if (!parsed.title) {
+        showToast('Couldn\'t read a task name — try e.g. "Report tomorrow 5pm !high"', 'error');
+        input.focus();
+        return;
+    }
     
     const now = Date.now();
     
+    // Default reminder: due date minus defaultReminderHours (same rule the
+    // advanced form uses) so quick-added tasks can notify you too.
+    let reminder = null;
+    if (parsed.dueDate && settings.defaultReminderHours) {
+        const due = new Date(parsed.dueDate);
+        if (!isNaN(due.getTime())) {
+            const rem = new Date(due.getTime() - settings.defaultReminderHours * 3600000);
+            reminder =
+                `${rem.getFullYear()}-${pad2(rem.getMonth() + 1)}-${pad2(rem.getDate())}T${pad2(rem.getHours())}:${pad2(rem.getMinutes())}`;
+        }
+    }
+    
     const task = {
         id: generateTaskId(), // *** FIXED: was Date.now().toString() (collision risk) ***
-        title: title,
+        title: parsed.title,
         description: '',
-        category: settings.defaultCategory,
-        priority: settings.defaultPriority,
-        dueDate: null,
-        reminder: null,
-        repeat: false,
-        repeatFrequency: null,
-        tags: [],
+        category: parsed.category || settings.defaultCategory,
+        priority: parsed.priority || settings.defaultPriority,
+        dueDate: parsed.dueDate,
+        reminder,
+        repeat: parsed.repeat,
+        repeatFrequency: parsed.repeat ? parsed.repeatFrequency : null,
+        tags: parsed.tags,
         completed: false,
         createdAt: new Date(now).toISOString(),
         order: now, // *** NEW: For manual sorting
-        parentId: null // *** NEW: For subtasks
+        parentId: parsed.parentId // *** NEW: smart "Parent > subtask" ***
     };
     
     tasks.push(task);
-    saveToHistory('Quick add task: ' + title);
+    saveToHistory('Quick add task: ' + task.title);
     await saveTasks(); // *** UPDATED: Await DB save
     renderTasks();
     renderAISummary(); 
     input.value = '';
-    showToast('Task added successfully', 'success');
+    updateQuickEntryPreview();
+    
+    // Summarise what the smart entry understood
+    const bits = [];
+    if (parsed.dueDate) bits.push(formatDateDisplay(parsed.dueDate));
+    if (parsed.priority) bits.push(capitalize(parsed.priority));
+    if (parsed.category) bits.push(capitalize(parsed.category));
+    if (parsed.tags.length) bits.push(parsed.tags.map(t => '#' + t).join(' '));
+    if (parsed.repeat) bits.push(capitalize(parsed.repeatFrequency));
+    if (parsed.parentTitle) bits.push('under "' + parsed.parentTitle + '"');
+    showToast(
+        bits.length ? `Added "${task.title}" \u00b7 ${bits.join(' \u00b7 ')}` : 'Task added successfully',
+        'success'
+    );
 }
 
 function openAdvancedForm() {
@@ -3491,6 +3918,7 @@ function showHelp() {
         '<i class="fas fa-question-circle"></i> Help',
         `<ul style="list-style-position: inside; padding-left: 1rem;">
             <li><strong>Search:</strong> Use the search bar to find tasks by title, description, or tags.</li>
+            <li><strong>Smart Quick Entry:</strong> Type naturally in the quick bar — e.g. <code>"Report tomorrow 5pm !high #work @office every week"</code> or <code>"Project X &gt; write outline"</code> to create a subtask. A live preview shows how your text is parsed before you press Enter.</li>
             <li><strong>Subtasks:</strong> Click the <i class="fas fa-plus-circle"></i> icon on a task to add a subtask. Use the chevron to collapse/expand subtasks.</li>
             <li><strong>AD / BS Dates:</strong> Toggle any due date or reminder between AD (Gregorian) and BS (Bikram Sambat). Your choice is remembered, and the task list follows it.</li>
             <li><strong>Drag & Drop:</strong> In the 'Manual Order' sort view, drag top-level tasks to reorder them.</li>

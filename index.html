@@ -96,14 +96,23 @@
                 <input type="text"
                        id="quickTaskInput"
                        class="quick-task-input"
-                       placeholder="Quick add a task... (Press Enter)"
-                       aria-label="Quick add task">
+                       placeholder='Quick add... "Report tomorrow 5pm !high #work"'
+                       aria-label="Quick add task"
+                       autocomplete="off"
+                       aria-describedby="quickEntrySyntax">
                 <button onclick="quickAddTask()" class="btn-quick-add" aria-label="Add task">
                     <i class="fas fa-plus"></i> Quick Add
                 </button>
                 <button onclick="openAdvancedForm()" class="btn-quick-add" aria-label="Open advanced form">
                     <i class="fas fa-edit"></i> Advanced
                 </button>
+            </div>
+            <!-- Live smart-entry preview: shows how the text will be parsed -->
+            <div id="quickEntryPreview" class="quick-entry-preview" aria-live="polite"></div>
+            <div id="quickEntrySyntax" class="quick-entry-syntax">
+                Smart entry: <code>tomorrow 5pm</code> · <code>in 2 hours</code> · <code>dec 25</code> ·
+                <code>!high</code> · <code>#tag</code> · <code>@office</code> · <code>every week</code> ·
+                <code>Parent task &gt; subtask</code>
             </div>
         </div>
 
