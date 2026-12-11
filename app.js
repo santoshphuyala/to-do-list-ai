@@ -61,12 +61,47 @@ let settings = {
     defaultCategory: 'personal',
     defaultPriority: 'medium',
     defaultReminderHours: 2,
+    dateSystem: 'AD', // *** NEW: 'AD' (Gregorian) or 'BS' (Bikram Sambat) for date inputs ***
     pinEnabled: false,
     pin: null,
     theme: 'light'
 };
 let pendingImportData = null;
 let lastFocusedElement = null; // *** NEW: For a11y focus management
+
+/**
+ * *** FIXED: Collision-proof task IDs. Using bare Date.now() meant two tasks
+ * created in the same millisecond shared a key, and IndexedDB's keyPath
+ * silently overwrote one of them (data loss).
+ */
+function generateTaskId() {
+    return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
+
+/**
+ * *** FIXED: Add months while clamping the day of month (Jan 31 + 1 month
+ * becomes Feb 28/29, not Mar 3 as Date.setMonth() does).
+ */
+function addMonthsClamped(date, months) {
+    const day = date.getDate();
+    date.setDate(1);
+    date.setMonth(date.getMonth() + months);
+    const lastDay = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+    date.setDate(Math.min(day, lastDay));
+    return date;
+}
+
+/**
+ * *** FIXED: exclusive end of the current calendar week (Sunday through
+ * Saturday). "This Week" previously meant a rolling 168 hours from now, so on
+ * Wednesday it counted next Tuesday — not this week at all.
+ */
+function getWeekEnd() {
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const daysLeftInWeek = 7 - today.getDay(); // getDay(): 0 = Sunday
+    return new Date(today.getTime() + daysLeftInWeek * 24 * 60 * 60 * 1000);
+}
 
 
 // Initialize App
@@ -119,6 +154,12 @@ function setupEventListeners() {
         }
     });
 
+    // *** NEW: live smart-entry preview as the user types ***
+    const quickTaskInput = document.getElementById('quickTaskInput');
+    if (quickTaskInput) {
+        quickTaskInput.addEventListener('input', updateQuickEntryPreview);
+    }
+
     document.getElementById('pinInput').addEventListener('keypress', function(e) {
         if (e.key === 'Enter') {
             verifyPin();
@@ -135,6 +176,9 @@ function setupEventListeners() {
     const sortSelect = document.getElementById('sortSelect');
     if (sortSelect) {
         sortSelect.addEventListener('change', (e) => setSortOption(e.target.value));
+        // *** FIXED: the select always showed its first option ("Manual Order")
+        // even though the app defaults to sorting by due date. Sync it. ***
+        sortSelect.value = currentSort;
     }
     
     // *** NEW: Search input listener ***
@@ -152,6 +196,17 @@ function setupEventListeners() {
     
     // *** NEW: Keyboard shortcuts for undo/redo ***
     document.addEventListener('keydown', function(e) {
+        // *** FIXED: never hijack undo/redo while the user is typing in an
+        // input, textarea or contenteditable (Ctrl+Z there must edit text). ***
+        const target = e.target;
+        const isEditing = target && (
+            target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable
+        );
+        if (isEditing) return;
+
         // Ctrl+Z for undo
         if (e.ctrlKey && e.key === 'z' && !e.shiftKey) {
             e.preventDefault();
@@ -166,6 +221,9 @@ function setupEventListeners() {
     
     // *** NEW: URL Hash change listener for filters ***
     window.addEventListener('hashchange', handleHashChange);
+
+    // *** NEW: AD/BS date system input listeners ***
+    wireDateInputEvents();
 }
 
 // *** NEW: Handle URL Hash Change ***
@@ -311,7 +369,7 @@ function updateFilterCounts() {
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const tomorrow = new Date(today.getTime() + 24 * 60 * 60 * 1000);
-    const weekEnd = new Date(today.getTime() + 7 * 24 * 60 * 60 * 1000);
+    const weekEnd = getWeekEnd(); // *** FIXED: calendar week, not rolling 7 days ***
     
     const pendingTasks = tasks.filter(t => !t.completed);
     
@@ -366,7 +424,7 @@ function matchesQuickFilter(task) {
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const tomorrow = new Date(today.getTime() + 24 * 60 * 60 * 1000);
-    const weekEnd = new Date(today.getTime() + 7 * 24 * 60 * 60 * 1000);
+    const weekEnd = getWeekEnd(); // *** FIXED: calendar week, not rolling 7 days ***
     
     if (!task.dueDate) return false;
     const dueDate = new Date(task.dueDate);
@@ -491,39 +549,460 @@ if (quickInput) {
     };
 }
 
+// ===========================================================================
+// *** NEW: QUICK ENTRY + SMART ENTRY LOGIC ***
+// ===========================================================================
+// The quick bar understands natural-language shortcuts and returns a fully
+// populated task. Everything is parsed client-side by parseQuickEntry().
+
+const QUICK_ENTRY_SYNTAX_HINT =
+    'Smart entry: "tomorrow 5pm" \u00b7 "in 2 hours" \u00b7 "dec 25" \u00b7 !high \u00b7 #tag \u00b7 @office \u00b7 "every week" \u00b7 Parent > subtask';
+
+// Keyword -> category inference when no explicit @category was given
+const SMART_CATEGORY_KEYWORDS = {
+    office: /\b(meeting|report|call|email|client|deadline|presentation|standup|deploy|invoice|proposal|interview|boss|office|project|sprint|review|payroll|stakeholder|presentation|colleague)\b/i,
+    personal: /\b(buy|grocery|groceries|doctor|dentist|gym|birthday|gift|clean|laundry|rent|bank|haircut|medicine|pickup|drop-off|dropoff|family|mom|dad|mother|father|wife|husband|kids|children|pet|vet|travel|flight|hotel|cook|dinner|lunch)\b/i
+};
+
+const SMART_URGENT_WORDS = /\b(asap|urgent|immediately|critical)\b/i;
+
+const WEEKDAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+
+function startOfToday() {
+    const n = new Date();
+    return new Date(n.getFullYear(), n.getMonth(), n.getDate());
+}
+
+/** Expand 'mon'/'tue'/'thu'... to a full lowercase weekday name. */
+function expandWeekday(token) {
+    const t = token.toLowerCase();
+    const map = { sun: 'sunday', mon: 'monday', tue: 'tuesday', tues: 'tuesday',
+                  wed: 'wednesday', thu: 'thursday', thur: 'thursday', thurs: 'thursday',
+                  fri: 'friday', sat: 'saturday' };
+    return map[t] || t;
+}
+
+/** Month prefix ('jan', 'sept', ...) -> 0-based month index, or -1. */
+function monthIndexFromPrefix(prefix) {
+    const months = ['january', 'february', 'march', 'april', 'may', 'june',
+                    'july', 'august', 'september', 'october', 'november', 'december'];
+    const p = prefix.toLowerCase();
+    return months.findIndex(m => m.startsWith(p));
+}
+
+/** Find an existing task to attach a "Parent > child" subtask to. */
+function findParentTask(name) {
+    const q = name.toLowerCase().trim();
+    if (!q) return null;
+    const pending = tasks.filter(t => !t.completed);
+    return pending.find(t => (t.title || '').toLowerCase() === q)
+        || pending.find(t => (t.title || '').toLowerCase().includes(q))
+        || tasks.find(t => (t.title || '').toLowerCase() === q)
+        || null;
+}
+
+/**
+ * Parse quick-entry text into a task payload.
+ *
+ * Supported syntax (all optional, combinable):
+ *   Dates    today, tomorrow, tmr, tonight, eod, this weekend, next week,
+ *            monday..sunday, "next monday", dec 25 / 25 dec / 2026-12-25 /
+ *            25/12/2026, "in 3 days", "in 2 hours"
+ *   Times    5pm, 5:30pm, 17:30, "at 9am"  (time-only defaults to the next
+ *            occurrence: today if still ahead, otherwise tomorrow)
+ *   Priority !urgent !high !medium !low !asap !p1..!p4  (smart fallback:
+ *            the words asap/urgent/immediately/critical imply urgent)
+ *   Tags     #work #home
+ *   Category @office @personal @misc   (smart fallback: keyword inference)
+ *   Repeat   "every day|week|month|year" or "every monday"
+ *   Subtask  "Parent task title > my new subtask"
+ *
+ * @param {string} raw
+ * @returns {{title:string, dueDate:string|null, priority:string|null,
+ *            category:string|null, tags:string[], repeat:boolean,
+ *            repeatFrequency:string|null, parentId:string|null,
+ *            parentTitle:string|null, inferredPriority:boolean,
+ *            inferredCategory:boolean}}
+ */
+function parseQuickEntry(raw) {
+    const result = {
+        title: '',
+        dueDate: null,
+        priority: null,
+        category: null,
+        tags: [],
+        repeat: false,
+        repeatFrequency: null,
+        parentId: null,
+        parentTitle: null,
+        inferredPriority: false,
+        inferredCategory: false
+    };
+    if (!raw || !String(raw).trim()) return result;
+
+    let text = String(raw).trim();
+
+    // --- 1) Subtask syntax: "Parent > child" (only when the left side matches
+    // an existing task; otherwise the text is kept verbatim) ---
+    const gtIdx = text.indexOf('>');
+    if (gtIdx > 0) {
+        const left = text.slice(0, gtIdx).trim();
+        const right = text.slice(gtIdx + 1).trim();
+        if (left && right) {
+            const parent = findParentTask(left);
+            if (parent) {
+                result.parentId = parent.id;
+                result.parentTitle = parent.title;
+                text = right;
+            }
+        }
+    }
+
+    // --- 2) Tags: #tag ---
+    text = text.replace(/#[\p{L}\p{N}_-]+/gu, m => {
+        const tag = m.slice(1);
+        if (tag) result.tags.push(tag);
+        return ' ';
+    });
+
+    // --- 3) Category: @office / @personal / @misc ---
+    // Anchored to a word start so an email like "john@office" is untouched.
+    text = text.replace(/(^|\s)@(office|personal|misc)\b/gi, (m, space, cat) => {
+        result.category = cat.toLowerCase();
+        return space;
+    });
+
+    // --- 4) Explicit priority: !high etc. (anchored to a word start) ---
+    text = text.replace(/(^|\s)!(urgent|high|medium|low|asap|p[1-4])\b/gi, (m, space, p) => {
+        p = p.toLowerCase();
+        const map = { asap: 'urgent', p1: 'urgent', p2: 'high', p3: 'medium', p4: 'low' };
+        result.priority = map[p] || p;
+        return space;
+    });
+
+    // --- 5) Repeat: "every day|week|month|year" / "every <weekday>" ---
+    // For "every <weekday>" the weekday is remembered so it can also become
+    // the FIRST due date (the token itself is stripped from the title).
+    let repeatWeekdayTarget = null;
+    const repeatMatch = /\bevery\s+(day|week|month|year|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/i.exec(text);
+    if (repeatMatch) {
+        const token = repeatMatch[1].toLowerCase();
+        result.repeat = true;
+        if (token === 'day') result.repeatFrequency = 'daily';
+        else if (token === 'week') result.repeatFrequency = 'weekly';
+        else if (token === 'month') result.repeatFrequency = 'monthly';
+        else if (token === 'year') result.repeatFrequency = 'yearly';
+        else {
+            result.repeatFrequency = 'weekly'; // "every <weekday>" = weekly
+            repeatWeekdayTarget = WEEKDAY_NAMES.indexOf(token);
+        }
+        text = text.replace(repeatMatch[0], ' ');
+    }
+
+    // --- 6) Time extraction ---
+    let time = null;          // 'HH:MM' explicit clock time
+    let relativeTime = null;  // 'HH:MM' derived from "in N hours/minutes"
+
+    let m = /\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i.exec(text);
+    if (m) {
+        let h = parseInt(m[1], 10);
+        const mm = m[2] ? parseInt(m[2], 10) : 0;
+        const mer = m[3].toLowerCase();
+        if (mer === 'pm' && h < 12) h += 12;
+        if (mer === 'am' && h === 12) h = 0;
+        if (h >= 0 && h <= 23 && mm <= 59) time = `${pad2(h)}:${pad2(mm)}`;
+        text = text.replace(m[0], ' ');
+    } else {
+        m = /\b(?:at\s+)?([01]?\d|2[0-3]):([0-5]\d)\b/.exec(text);
+        if (m) {
+            time = `${pad2(parseInt(m[1], 10))}:${m[2]}`;
+            text = text.replace(m[0], ' ');
+        }
+    }
+
+    // --- 7) Date extraction (first match wins) ---
+    let date = null;          // local Date (midnight unless relative time)
+    let defaultTime = null;   // time implied by the phrase (tonight/eod/...)
+
+    // 7a) ISO: 2026-12-25
+    m = /\b(\d{4})-(\d{2})-(\d{2})\b/.exec(text);
+    if (m) {
+        const d = new Date(+m[1], +m[2] - 1, +m[3]);
+        if (!isNaN(d.getTime()) && d.getMonth() === +m[2] - 1) {
+            date = d;
+            text = text.replace(m[0], ' ');
+        }
+    }
+
+    // 7b) Day-first: 25/12/2026 (Nepal convention: DD/MM/YYYY)
+    if (!date) {
+        m = /\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/.exec(text);
+        if (m) {
+            const d = new Date(+m[3], +m[2] - 1, +m[1]);
+            if (!isNaN(d.getTime()) && d.getMonth() === +m[2] - 1 && d.getDate() === +m[1]) {
+                date = d;
+                text = text.replace(m[0], ' ');
+            }
+        }
+    }
+
+    // 7c) Relative: "in 3 days", "in 2 hours", "in 30 minutes"
+    if (!date) {
+        m = /\bin\s+(\d{1,4})\s+(minute|hour|day|week|month)s?\b/i.exec(text);
+        if (m) {
+            const n = parseInt(m[1], 10);
+            const unit = m[2].toLowerCase();
+            const d = new Date();
+            if (unit === 'minute') d.setMinutes(d.getMinutes() + n);
+            else if (unit === 'hour') d.setHours(d.getHours() + n);
+            else if (unit === 'day') d.setDate(d.getDate() + n);
+            else if (unit === 'week') d.setDate(d.getDate() + 7 * n);
+            else d.setMonth(d.getMonth() + n);
+            if (unit === 'minute' || unit === 'hour') {
+                relativeTime = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+            }
+            date = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+            text = text.replace(m[0], ' ');
+        }
+    }
+
+    // 7d) Named phrases
+    if (!date) {
+        const phrases = [
+            [/\btonight\b/i, () => { defaultTime = '20:00'; return startOfToday(); }],
+            [/\b(?:end\s+of\s+(?:the\s+)?day|eod)\b/i, () => { defaultTime = '17:00'; return startOfToday(); }],
+            [/\btoday\b/i, () => startOfToday()],
+            [/\b(?:tomorrow|tmr)\b/i, () => { const d = startOfToday(); d.setDate(d.getDate() + 1); return d; }],
+            [/\bthis\s+weekend\b/i, () => {
+                const d = startOfToday();
+                d.setDate(d.getDate() + ((6 - d.getDay() + 7) % 7)); // coming Saturday
+                defaultTime = '10:00';
+                return d;
+            }],
+            [/\bnext\s+week\b/i, () => { const d = startOfToday(); d.setDate(d.getDate() + 7); return d; }]
+        ];
+        for (const [re, fn] of phrases) {
+            const mm = re.exec(text);
+            if (mm) {
+                date = fn();
+                text = text.replace(mm[0], ' ');
+                break;
+            }
+        }
+    }
+
+    // 7e) Weekday names: "friday", "next monday" — or the weekday remembered
+    // from "every <weekday>" above.
+    if (!date && repeatWeekdayTarget !== null) {
+        const d = startOfToday();
+        const diff = (repeatWeekdayTarget - d.getDay() + 7) % 7;
+        d.setDate(d.getDate() + diff);
+        date = d;
+    }
+    if (!date) {
+        m = /\b(next\s+)?(sunday|monday|tuesday|wednesday|thursday|friday|saturday|sun|mon|tues?|weds?|thur?s?|fri|sat)\b/i.exec(text);
+        if (m) {
+            const isNext = !!m[1];
+            const target = WEEKDAY_NAMES.indexOf(expandWeekday(m[2]));
+            if (target >= 0) {
+                const d = startOfToday();
+                let diff = (target - d.getDay() + 7) % 7;
+                if (diff === 0 && isNext) diff = 7;
+                d.setDate(d.getDate() + diff);
+                date = d;
+                text = text.replace(m[0], ' ');
+            }
+        }
+    }
+
+    // 7f) Month-name dates: "dec 25", "dec 25 2027", "25 dec"
+    if (!date) {
+        m = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:\s+(\d{4}))?\b/i.exec(text);
+        if (m) {
+            const mo = monthIndexFromPrefix(m[1]);
+            const day = parseInt(m[2], 10);
+            if (mo >= 0 && day >= 1 && day <= 31) {
+                let year = m[3] ? parseInt(m[3], 10) : new Date().getFullYear();
+                let d = new Date(year, mo, day);
+                if (!isNaN(d.getTime()) && d.getMonth() === mo) {
+                    if (!m[3] && d < startOfToday()) d = new Date(year + 1, mo, day);
+                    date = d;
+                    text = text.replace(m[0], ' ');
+                }
+            }
+        }
+    }
+    if (!date) {
+        m = /\b(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i.exec(text);
+        if (m) {
+            const mo = monthIndexFromPrefix(m[2]);
+            const day = parseInt(m[1], 10);
+            if (mo >= 0 && day >= 1 && day <= 31) {
+                let year = new Date().getFullYear();
+                let d = new Date(year, mo, day);
+                if (!isNaN(d.getTime()) && d.getMonth() === mo) {
+                    if (d < startOfToday()) d = new Date(year + 1, mo, day);
+                    date = d;
+                    text = text.replace(m[0], ' ');
+                }
+            }
+        }
+    }
+
+    // --- 8) Compose the due date (always AD 'YYYY-MM-DDTHH:mm') ---
+    if (date) {
+        const t = time || relativeTime || defaultTime || '09:00';
+        result.dueDate =
+            `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${t}`;
+    } else if (time) {
+        // Time only ("5pm"): today if it is still ahead, otherwise tomorrow
+        const d = startOfToday();
+        const [hh, mm] = time.split(':').map(Number);
+        const candidate = new Date(d.getFullYear(), d.getMonth(), d.getDate(), hh, mm);
+        if (candidate <= new Date()) d.setDate(d.getDate() + 1);
+        result.dueDate =
+            `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${time}`;
+    }
+
+    // --- 9) Smart priority fallback (words stay in the title) ---
+    if (!result.priority && SMART_URGENT_WORDS.test(text)) {
+        result.priority = 'urgent';
+        result.inferredPriority = true;
+    }
+
+    // --- 10) Smart category fallback ---
+    if (!result.category) {
+        if (SMART_CATEGORY_KEYWORDS.office.test(text)) {
+            result.category = 'office';
+            result.inferredCategory = true;
+        } else if (SMART_CATEGORY_KEYWORDS.personal.test(text)) {
+            result.category = 'personal';
+            result.inferredCategory = true;
+        }
+    }
+
+    // --- 11) Clean up the remaining title ---
+    result.title = text
+        .replace(/\s+/g, ' ')
+        .replace(/^[\s:,_\-\u2013\u2014|]+/, '')
+        .replace(/[\s:,_\-\u2013\u2014|]+$/, '')
+        .trim();
+
+    return result;
+}
+
+/** Live preview chips under the quick bar (shows how text will be parsed). */
+function updateQuickEntryPreview() {
+    const input = document.getElementById('quickTaskInput');
+    const preview = document.getElementById('quickEntryPreview');
+    if (!input || !preview) return;
+
+    const raw = input.value.trim();
+    if (!raw) {
+        preview.innerHTML = '';
+        return;
+    }
+
+    const p = parseQuickEntry(raw);
+    const chips = [];
+
+    chips.push(`<span class="qchip qchip-title">${escapeHtml(p.title || '\u2026')}</span>`);
+
+    if (p.dueDate) {
+        chips.push(`<span class="qchip qchip-date"><i class="fas fa-calendar-day"></i> ${escapeHtml(formatDateDisplay(p.dueDate))}</span>`);
+    }
+    if (p.priority) {
+        chips.push(`<span class="qchip qchip-priority"><i class="fas fa-flag"></i> ${capitalize(p.priority)}${p.inferredPriority ? ' \u00b7 smart' : ''}</span>`);
+    }
+    if (p.category) {
+        chips.push(`<span class="qchip qchip-category"><i class="fas fa-folder"></i> ${capitalize(p.category)}${p.inferredCategory ? ' \u00b7 smart' : ''}</span>`);
+    }
+    if (p.tags.length) {
+        chips.push(`<span class="qchip qchip-tag"><i class="fas fa-tag"></i> ${escapeHtml(p.tags.map(t => '#' + t).join(' '))}</span>`);
+    }
+    if (p.repeat) {
+        chips.push(`<span class="qchip qchip-repeat"><i class="fas fa-redo"></i> ${capitalize(p.repeatFrequency)}</span>`);
+    }
+    if (p.parentTitle) {
+        chips.push(`<span class="qchip qchip-parent"><i class="fas fa-level-up-alt"></i> Under: ${escapeHtml(p.parentTitle)}</span>`);
+    }
+
+    if (chips.length === 1 && !p.dueDate && !p.priority && !p.category &&
+        !p.tags.length && !p.repeat && !p.parentTitle) {
+        // Nothing smart detected yet — show the syntax tip instead
+        preview.innerHTML = `<span class="qchip qchip-hint">${QUICK_ENTRY_SYNTAX_HINT}</span>`;
+    } else {
+        preview.innerHTML = chips.join('');
+    }
+}
+
 // Task Management
 async function quickAddTask() {
     const input = document.getElementById('quickTaskInput');
-    const title = input.value.trim();
+    const raw = input.value.trim();
     
-    if (!title) return;
+    if (!raw) return;
+    
+    // *** NEW: smart entry — parse dates, times, priority, tags, category,
+    // repeat and "Parent > subtask" out of the text ***
+    const parsed = parseQuickEntry(raw);
+    if (!parsed.title) {
+        showToast('Couldn\'t read a task name — try e.g. "Report tomorrow 5pm !high"', 'error');
+        input.focus();
+        return;
+    }
     
     const now = Date.now();
     
+    // Default reminder: due date minus defaultReminderHours (same rule the
+    // advanced form uses) so quick-added tasks can notify you too.
+    let reminder = null;
+    if (parsed.dueDate && settings.defaultReminderHours) {
+        const due = new Date(parsed.dueDate);
+        if (!isNaN(due.getTime())) {
+            const rem = new Date(due.getTime() - settings.defaultReminderHours * 3600000);
+            reminder =
+                `${rem.getFullYear()}-${pad2(rem.getMonth() + 1)}-${pad2(rem.getDate())}T${pad2(rem.getHours())}:${pad2(rem.getMinutes())}`;
+        }
+    }
+    
     const task = {
-        id: now.toString(),
-        title: title,
+        id: generateTaskId(), // *** FIXED: was Date.now().toString() (collision risk) ***
+        title: parsed.title,
         description: '',
-        category: settings.defaultCategory,
-        priority: settings.defaultPriority,
-        dueDate: null,
-        reminder: null,
-        repeat: false,
-        repeatFrequency: null,
-        tags: [],
+        category: parsed.category || settings.defaultCategory,
+        priority: parsed.priority || settings.defaultPriority,
+        dueDate: parsed.dueDate,
+        reminder,
+        repeat: parsed.repeat,
+        repeatFrequency: parsed.repeat ? parsed.repeatFrequency : null,
+        tags: parsed.tags,
         completed: false,
         createdAt: new Date(now).toISOString(),
         order: now, // *** NEW: For manual sorting
-        parentId: null // *** NEW: For subtasks
+        parentId: parsed.parentId // *** NEW: smart "Parent > subtask" ***
     };
     
     tasks.push(task);
-    saveToHistory('Quick add task: ' + title);
+    saveToHistory('Quick add task: ' + task.title);
     await saveTasks(); // *** UPDATED: Await DB save
     renderTasks();
     renderAISummary(); 
     input.value = '';
-    showToast('Task added successfully', 'success');
+    updateQuickEntryPreview();
+    
+    // Summarise what the smart entry understood
+    const bits = [];
+    if (parsed.dueDate) bits.push(formatDateDisplay(parsed.dueDate));
+    if (parsed.priority) bits.push(capitalize(parsed.priority));
+    if (parsed.category) bits.push(capitalize(parsed.category));
+    if (parsed.tags.length) bits.push(parsed.tags.map(t => '#' + t).join(' '));
+    if (parsed.repeat) bits.push(capitalize(parsed.repeatFrequency));
+    if (parsed.parentTitle) bits.push('under "' + parsed.parentTitle + '"');
+    showToast(
+        bits.length ? `Added "${task.title}" \u00b7 ${bits.join(' \u00b7 ')}` : 'Task added successfully',
+        'success'
+    );
 }
 
 function openAdvancedForm() {
@@ -537,6 +1016,7 @@ function openAdvancedForm() {
     document.getElementById('taskParentId').value = ''; // *** NEW: Clear parent ID
     document.getElementById('taskCategory').value = settings.defaultCategory;
     document.getElementById('taskPriority').value = settings.defaultPriority;
+    prepareDateInputs(); // *** NEW: sync AD/BS date pickers ***
     document.getElementById('taskModal').classList.remove('hidden');
     
     // *** NEW: a11y focus ***
@@ -597,8 +1077,10 @@ async function saveTask(event) {
     const description = document.getElementById('taskDescription').value.trim();
     const category = document.getElementById('taskCategory').value;
     const priority = document.getElementById('taskPriority').value;
-    const dueDate = document.getElementById('taskDueDate').value;
-    const reminder = document.getElementById('taskReminder').value;
+    // *** UPDATED: read dates through the AD/BS-aware helpers so they work
+    // whichever date system (AD or BS) the form is currently showing. ***
+    const dueDate = readDateFieldValue('due');
+    const reminder = readDateFieldValue('reminder');
     const repeat = document.getElementById('taskRepeat').checked;
     const repeatFrequency = repeat ? document.getElementById('repeatFrequency').value : null;
     const tags = document.getElementById('taskTags').value
@@ -625,13 +1107,15 @@ async function saveTask(event) {
             task.repeatFrequency = repeatFrequency;
             task.tags = tags;
             task.parentId = parentId; // Allow changing parent
+            // *** FIXED: record the edit in history so Ctrl+Z can undo it ***
+            saveToHistory('Updated task: ' + title);
         }
         showToast('Task updated successfully', 'success');
     } else {
         // Create new task
         const now = Date.now();
         const task = {
-            id: now.toString(),
+            id: generateTaskId(), // *** FIXED: was Date.now().toString() ***
             title,
             description,
             category,
@@ -672,10 +1156,12 @@ function editTask(taskId) {
     document.getElementById('taskDescription').value = task.description || '';
     document.getElementById('taskCategory').value = task.category;
     document.getElementById('taskPriority').value = task.priority;
-    document.getElementById('taskDueDate').value = task.dueDate || '';
-    document.getElementById('taskReminder').value = task.reminder || '';
+    // *** UPDATED: write dates through the AD/BS-aware helper ***
+    prepareDateInputs();
+    writeDateFieldValue('due', task.dueDate || '');
+    writeDateFieldValue('reminder', task.reminder || '');
     document.getElementById('taskRepeat').checked = task.repeat;
-    document.getElementById('taskTags').value = task.tags.join(', ');
+    document.getElementById('taskTags').value = Array.isArray(task.tags) ? task.tags.join(', ') : '';
     
     if (task.repeat) {
         document.getElementById('repeatOptions').classList.remove('hidden');
@@ -715,6 +1201,8 @@ async function deleteTask(taskId) {
 
     showConfirmModal('Confirm Deletion', message, async () => {
         tasks = tasks.filter(t => !tasksToDelete.includes(t.id));
+        // *** FIXED: record deletions in history so they can be undone ***
+        saveToHistory(`Deleted task: ${task.title}`);
         await saveTasks(); // *** UPDATED: Await DB save
         
         // Clear selection
@@ -819,6 +1307,8 @@ function deleteSelectedTasks() {
 
         tasks = tasks.filter(t => !finalTasksToDelete.has(t.id));
         selectedTasks = new Set();
+        // *** FIXED: record bulk deletions in history so they can be undone ***
+        saveToHistory(`Deleted ${finalTasksToDelete.size} selected task(s)`);
         await saveTasks(); // *** UPDATED
         renderTasks();
         renderAISummary();
@@ -830,6 +1320,8 @@ async function clearAllTasks() {
     showConfirmModal('Confirm Clear All', 'Are you sure you want to delete ALL tasks permanently? This cannot be undone.', async () => {
         tasks = [];
         selectedTasks = new Set();
+        // *** FIXED: record the clear so the history stack reflects reality ***
+        saveToHistory('Cleared all tasks');
         await saveTasks(); // *** UPDATED
         renderTasks();
         renderAISummary();
@@ -848,10 +1340,13 @@ function updateBulkActionUI() {
     }
     
     // Check if the "Select All" checkbox should be indeterminate/checked
+    // *** FIXED: there are two "Select All" checkboxes (bulk bar + table
+    // header) that previously shared one id, so only the first ever updated.
+    // Both are now kept in sync. ***
     const visibleTasksCount = document.querySelectorAll('.task-checkbox-multi').length;
-    const selectAllCheckbox = document.getElementById('selectAllCheckbox');
+    const selectAllCheckboxes = document.querySelectorAll('#selectAllCheckbox, #selectAllCheckboxHeader');
     
-    if (selectAllCheckbox) {
+    selectAllCheckboxes.forEach(selectAllCheckbox => {
          if (visibleTasksCount > 0 && count === visibleTasksCount) {
             selectAllCheckbox.checked = true;
             selectAllCheckbox.indeterminate = false;
@@ -866,7 +1361,7 @@ function updateBulkActionUI() {
             selectAllCheckbox.checked = false;
             selectAllCheckbox.indeterminate = selectedTasks.size > 0;
         }
-    }
+    });
 }
 
 async function toggleTask(taskId) {
@@ -881,7 +1376,7 @@ async function toggleTask(taskId) {
         
         if (task.repeat) {
             const newTask = { ...task };
-            newTask.id = Date.now().toString();
+            newTask.id = generateTaskId();
             newTask.completed = false;
             newTask.completedAt = null;
             newTask.createdAt = new Date().toISOString();
@@ -894,7 +1389,7 @@ async function toggleTask(taskId) {
                 switch (task.repeatFrequency) {
                     case 'daily': nextDate.setDate(nextDate.getDate() + 1); break;
                     case 'weekly': nextDate.setDate(nextDate.getDate() + 7); break;
-                    case 'monthly': nextDate.setMonth(nextDate.getMonth() + 1); break;
+                    case 'monthly': addMonthsClamped(nextDate, 1); break;
                     case 'yearly': nextDate.setFullYear(nextDate.getFullYear() + 1); break;
                 }
                 newTask.dueDate = new Date(nextDate.getTime() - (nextDate.getTimezoneOffset() * 60000)).toISOString().slice(0, 16);
@@ -926,6 +1421,7 @@ async function toggleTask(taskId) {
         }
     }
     
+    saveToHistory(isCompleting ? 'Completed task: ' + task.title : 'Reopened task: ' + task.title);
     await saveTasks(); // *** UPDATED: Await DB save
     renderTasks();
     renderAISummary(); 
@@ -934,7 +1430,13 @@ async function toggleTask(taskId) {
 // Update Filter Logic
 function filterTasks(filter) {
     // *** UPDATED: Set URL Hash, which triggers handleHashChange() ***
-    window.location.hash = filter;
+    // *** FIXED: clicking the already-active tab produced no hashchange event
+    // (and therefore no re-render), so refresh explicitly in that case. ***
+    if (window.location.hash.substring(1) === filter) {
+        handleHashChange();
+    } else {
+        window.location.hash = filter;
+    }
     // Reset pagination when filter changes
     currentPage = 1;
 }
@@ -949,11 +1451,8 @@ function setSortOption(sortKey) {
 // *** MAJORLY UPDATED: renderTasks for Tabular Layout with Pagination ***
 function renderTasks() {
     try {
-        console.log('renderTasks called - checking table structure');
         const tableBody = document.getElementById('tasksTableBody');
         const paginationContainer = document.getElementById('paginationContainer');
-        
-        console.log('tableBody:', tableBody, 'paginationContainer:', paginationContainer);
         
         // Check if elements exist - if not, this might be the old structure
         if (!tableBody || !paginationContainer) {
@@ -1098,16 +1597,26 @@ function renderTasks() {
     
     // Flatten the tree for table display with indentation
     const flattenedTasks = [];
-    const flattenTasks = (tasks, level = 0) => {
-        for (const task of tasks) {
+    const flattenTasks = (taskList, level = 0) => {
+        for (const task of taskList) {
             task.level = level;
+            // *** NEW: collapse support — remember whether the task has children
+            // so the chevron can be rendered even while they are hidden.
+            task.hasChildren = !!(task.children && task.children.length > 0);
             flattenedTasks.push(task);
-            if (task.children && task.children.length > 0) {
+            if (task.hasChildren && !task.collapsed) {
                 flattenTasks(task.children, level + 1);
             }
         }
     };
     flattenTasks(taskTree);
+    
+    // *** FIXED: these totals were never assigned, so they stayed 0 forever:
+    // pagination always read "Showing 0-0 of 0 tasks", the page-number list was
+    // empty, and the Next button was permanently disabled. ***
+    totalTasks = flattenedTasks.length;
+    totalPages = Math.max(1, Math.ceil(totalTasks / pageSize));
+    if (currentPage > totalPages) currentPage = totalPages;
     
     // Apply pagination to flattened tasks
     const startIndex = (currentPage - 1) * pageSize;
@@ -1164,119 +1673,90 @@ function addSubtask(parentId) {
     const parentTask = tasks.find(t => t.id === parentId);
     if (!parentTask) return;
     
+    // *** a11y focus management ***
+    lastFocusedElement = document.activeElement;
+    
+    // *** FIXED: reset() wipes hidden fields (including taskParentId), so the
+    // form must be cleared BEFORE the parent id is written — otherwise every
+    // "subtask" created from this button was silently saved as a top-level
+    // task. ***
+    document.getElementById('taskForm').reset();
+    document.getElementById('taskId').value = '';
+    
     // Set the parent ID in the hidden field
     document.getElementById('taskParentId').value = parentId;
     
     // Update modal title
     document.getElementById('modalTitle').textContent = `Add Subtask to: ${parentTask.title}`;
     
-    // Clear form
-    document.getElementById('taskForm').reset();
-    document.getElementById('taskId').value = '';
-    
     // Set default category and priority from parent
     document.getElementById('taskCategory').value = parentTask.category;
     document.getElementById('taskPriority').value = parentTask.priority;
+    
+    prepareDateInputs(); // *** NEW: sync AD/BS date pickers ***
     
     // Show modal
     document.getElementById('taskModal').classList.remove('hidden');
 }
 
-// *** NEW: Toggle Task Completion ***
-function toggleTask(taskId) {
-    const task = tasks.find(t => t.id === taskId);
-    if (!task) return;
-    
-    const wasCompleted = task.completed;
-    task.completed = !task.completed;
-    
-    // Handle recurring tasks
-    if (task.completed && task.repeat) {
-        createNextRecurringTask(task);
-    }
-    
-    saveToHistory(task.completed ? 'Completed task: ' + task.title : 'Uncompleted task: ' + task.title);
-    scheduleAutoSave();
-    renderTasks();
-    renderAISummary();
-    
-    showToast(task.completed ? 'Task marked as completed' : 'Task marked as incomplete', 'success');
-}
+// *** FIXED: Removed a second duplicate toggleTask() here. It was the one
+// actually running (later declaration wins), which meant completing a task:
+//   - never recorded completedAt,
+//   - never linked the next recurring instance (previousInstanceId), so
+//     un-completing/deleting recurring tasks left orphaned copies,
+//   - stored the next due date as a UTC ISO string instead of the
+//     'YYYY-MM-DDTHH:mm' format every other code path uses,
+//   - and saved only after a 2-second debounce (data loss on quick close).
+// The async toggleTask() earlier in this file is now the single implementation.
+// Its inline recurrence helpers (createNextRecurringTask /
+// calculateNextDueDate) were removed with it.
 
-// *** NEW: Create Next Recurring Task ***
-function createNextRecurringTask(completedTask) {
-    const nextDueDate = calculateNextDueDate(completedTask.dueDate, completedTask.repeatFrequency);
-    
-    const newTask = {
-        id: Date.now().toString(),
-        title: completedTask.title,
-        description: completedTask.description,
-        category: completedTask.category,
-        priority: completedTask.priority,
-        dueDate: nextDueDate,
-        reminder: completedTask.reminder,
-        repeat: completedTask.repeat,
-        repeatFrequency: completedTask.repeatFrequency,
-        tags: [...completedTask.tags],
-        parentId: completedTask.parentId,
-        completed: false,
-        createdAt: new Date().toISOString(),
-        order: completedTask.order
-    };
-    
-    tasks.push(newTask);
-}
 
-// *** NEW: Calculate Next Due Date for Recurring Tasks ***
-function calculateNextDueDate(currentDueDate, frequency) {
-    const dueDate = new Date(currentDueDate);
-    const nextDate = new Date(dueDate);
-    
-    switch (frequency) {
-        case 'daily':
-            nextDate.setDate(nextDate.getDate() + 1);
-            break;
-        case 'weekly':
-            nextDate.setDate(nextDate.getDate() + 7);
-            break;
-        case 'monthly':
-            nextDate.setMonth(nextDate.getMonth() + 1);
-            break;
-        case 'yearly':
-            nextDate.setFullYear(nextDate.getFullYear() + 1);
-            break;
-    }
-    
-    return nextDate.toISOString();
-}
 // *** NEW: Render individual task as table row ***
 function renderTaskTableRow(task) {
     const isSelected = selectedTasks.has(task.id);
     const priorityClass = `priority-${task.priority}`;
     const categoryClass = `category-${task.category}`;
     const dueDateClass = getDueDateClass(task.dueDate);
-    const dueDateFormatted = task.dueDate ? formatDate(task.dueDate) : 'No due date';
+    const dueDateFormatted = task.dueDate ? formatDateDisplay(task.dueDate) : 'No due date';
+    const dueDateAlt = task.dueDate ? formatDateAlt(task.dueDate) : '';
     const indentLevel = task.level || 0;
     const indentStyle = indentLevel > 0 ? `padding-left: ${indentLevel * 2}rem;` : '';
     const isSubtask = indentLevel > 0;
+    // *** FIXED: escape ids before embedding them in inline handlers so an
+    // imported task with a weird id can't break out of the attribute. ***
+    const escId = escapeHtml(String(task.id));
+    // *** NEW: rows are draggable only in Manual Order view (top-level, pending)
+    const canDrag = currentSort === 'order' && !isSubtask && !task.completed;
+    const collapseIcon = task.collapsed ? 'fa-chevron-right' : 'fa-chevron-down';
     
     return `
-        <tr class="task-row ${task.completed ? 'completed' : ''} ${isSelected ? 'selected' : ''} ${isSubtask ? 'subtask-row' : ''}" data-task-id="${task.id}">
+        <tr class="task-row ${task.completed ? 'completed' : ''} ${isSelected ? 'selected' : ''} ${isSubtask ? 'subtask-row' : ''}" 
+            data-task-id="${escId}"
+            ${canDrag ? 'draggable="true"' : ''}>
             <td>
                 <input type="checkbox" 
                        class="task-checkbox-multi" 
-                       value="${task.id}"
+                       value="${escId}"
                        ${isSelected ? 'checked' : ''} 
-                       onchange="toggleTaskSelection('${task.id}', this.checked)">
+                       onchange="toggleTaskSelection('${escId}', this.checked)">
             </td>
             <td style="${indentStyle}">
                 <div class="task-content-wrapper">
                     <div class="task-title-section">
-                        ${isSubtask ? '<i class="fas fa-level-up-alt subtask-icon"></i>' : ''}
+                        ${task.hasChildren ? `
+                            <button type="button" 
+                                    class="collapse-btn ${task.collapsed ? 'collapsed' : ''}" 
+                                    onclick="toggleSubtaskCollapse('${escId}')" 
+                                    title="${task.collapsed ? 'Expand subtasks' : 'Collapse subtasks'}"
+                                    aria-label="${task.collapsed ? 'Expand subtasks' : 'Collapse subtasks'}">
+                                <i class="fas ${collapseIcon}"></i>
+                            </button>
+                        ` : (isSubtask ? '<i class="fas fa-level-up-alt subtask-icon"></i>' : '')}
                         <input type="checkbox" 
                                class="task-complete-checkbox" 
                                ${task.completed ? 'checked' : ''} 
-                               onchange="toggleTask('${task.id}')"
+                               onchange="toggleTask('${escId}')"
                                title="Mark as completed">
                         <div class="task-title ${task.completed ? 'completed-text' : ''}">${escapeHtml(task.title)}</div>
                     </div>
@@ -1300,19 +1780,19 @@ function renderTaskTableRow(task) {
                 <span class="priority-badge ${priorityClass}">${capitalize(task.priority)}</span>
             </td>
             <td>
-                <div class="due-date-cell ${dueDateClass}">${dueDateFormatted}</div>
+                <div class="due-date-cell ${dueDateClass}" ${dueDateAlt ? `title="${dueDateAlt}"` : ''}>${dueDateFormatted}</div>
             </td>
             <td>
                 <div class="task-actions">
                     ${!isSubtask ? `
-                        <button class="task-action-btn" onclick="addSubtask('${task.id}')" title="Add Subtask">
+                        <button class="task-action-btn" onclick="addSubtask('${escId}')" title="Add Subtask">
                             <i class="fas fa-plus-circle"></i>
                         </button>
                     ` : ''}
-                    <button class="task-action-btn" onclick="editTask('${task.id}')" title="Edit">
+                    <button class="task-action-btn" onclick="editTask('${escId}')" title="Edit">
                         <i class="fas fa-edit"></i>
                     </button>
-                    <button class="task-action-btn" onclick="deleteTask('${task.id}')" title="Delete">
+                    <button class="task-action-btn" onclick="deleteTask('${escId}')" title="Delete">
                         <i class="fas fa-trash"></i>
                     </button>
                 </div>
@@ -1387,14 +1867,8 @@ function goToNextPage() {
     }
 }
 
-function changePageSize() {
-    const pageSizeSelect = document.getElementById('pageSizeSelect');
-    if (!pageSizeSelect) return;
-    
-    pageSize = parseInt(pageSizeSelect.value);
-    currentPage = 1; // Reset to first page when changing page size
-    renderTasks();
-}
+// *** FIXED: removed changePageSize() — it targeted #pageSizeSelect, which
+// does not exist in the page (only #pageSizeSelectTop does), so it was dead code.
 
 function changePageSizeTop() {
     const pageSizeSelectTop = document.getElementById('pageSizeSelectTop');
@@ -1512,43 +1986,37 @@ function showAutoSaveIndicator() {
     }
 }
 
-// *** NEW: Enhanced saveTasks with history tracking ***
-async function saveTasks() {
-    try {
-        // Use a transaction to clear and re-populate
-        const tx = db.transaction(TASK_STORE, 'readwrite');
-        const store = tx.objectStore(TASK_STORE);
-        await store.clear();
-        
-        // Add all tasks
-        for (const task of tasks) {
-            await store.add(task);
-        }
-        
-        console.log('Tasks saved successfully');
-    } catch (error) {
-        console.error("Error saving tasks:", error);
-        throw error;
-    }
-}
+// *** FIXED: Removed a duplicate broken saveTasks() here (the correct
+// IndexedDB implementation near the bottom of this file is the one used).
 
-// *** NEW: Quick Export Menu Functions ***
-function showQuickExportMenu() {
+// *** FIXED: Quick Export Menu — single implementation (the duplicates that
+// existed later in this file were removed). Accepts the click event so the
+// menu can be positioned next to the button.
+function showQuickExportMenu(e) {
     const menu = document.getElementById('quickExportMenu');
-    if (menu) {
-        menu.style.display = 'block';
-        
-        // Position the menu relative to the export button
-        const exportBtn = event.target.closest('.icon-btn');
+    if (!menu) return;
+
+    if (menu.style.display === 'block') {
+        hideQuickExportMenu();
+        return;
+    }
+
+    menu.style.display = 'block';
+
+    // Position the menu relative to the export button
+    const exportBtn = (e && e.target && e.target.closest)
+        ? e.target.closest('.icon-btn')
+        : null;
+    if (exportBtn) {
         const rect = exportBtn.getBoundingClientRect();
         menu.style.top = (rect.bottom + window.scrollY + 8) + 'px';
-        menu.style.right = (window.innerWidth - rect.right) + 'px';
-        
-        // Close menu when clicking outside
-        setTimeout(() => {
-            document.addEventListener('click', hideQuickExportMenuOnClickOutside);
-        }, 100);
+        menu.style.right = Math.max(8, window.innerWidth - rect.right) + 'px';
     }
+
+    // Close menu when clicking outside
+    setTimeout(() => {
+        document.addEventListener('click', hideQuickExportMenuOnClickOutside);
+    }, 0);
 }
 
 function hideQuickExportMenu() {
@@ -1678,7 +2146,7 @@ function analyzeImportData(data, fileType) {
 function updateImportPreview() {
     // Update stats
     document.getElementById('fileType').textContent = importAnalysis.fileType.toUpperCase();
-    document.getElementById('totalTasks').textContent = importAnalysis.total;
+    document.getElementById('importTotalTasks').textContent = importAnalysis.total;
     document.getElementById('newTasksCount').textContent = importAnalysis.new;
     document.getElementById('duplicateTasksCount').textContent = importAnalysis.duplicates;
     
@@ -1739,7 +2207,7 @@ function handleImportMerge() {
         .filter(analysis => analysis.status === 'new')
         .map(analysis => ({
             ...analysis.task,
-            id: Date.now().toString() + Math.random(),
+            id: generateTaskId(), // *** FIXED: collision-proof id ***
             createdAt: new Date().toISOString()
         }));
     
@@ -1761,7 +2229,7 @@ function handleImportUpdate() {
         if (analysis.status === 'new') {
             newTasks.push({
                 ...analysis.task,
-                id: Date.now().toString() + Math.random(),
+                id: generateTaskId(), // *** FIXED: collision-proof id ***
                 createdAt: new Date().toISOString()
             });
         } else if (analysis.status === 'updated' && analysis.duplicate) {
@@ -1793,24 +2261,27 @@ function handleImportUpdate() {
 }
 
 function handleImportOverwrite() {
-    if (!confirm('This will delete all existing tasks and replace them with the imported tasks. This action cannot be undone. Continue?')) {
-        return;
-    }
-    
-    const newTasks = importAnalysis.tasks.map(analysis => ({
-        ...analysis.task,
-        id: Date.now().toString() + Math.random(),
-        createdAt: new Date().toISOString()
-    }));
-    
-    tasks = newTasks;
-    saveToHistory(`Overwrite import: ${newTasks.length} tasks replaced all existing tasks`);
-    saveTasks();
-    renderTasks();
-    renderAISummary();
-    
-    showToast(`${newTasks.length} tasks imported (all previous tasks replaced)`, 'success');
-    closeImportModal();
+    // *** FIXED: use the app's own confirmation modal instead of native confirm() ***
+    showConfirmModal(
+        'Replace All Tasks',
+        'This will delete all existing tasks and replace them with the imported tasks. This action cannot be undone. Continue?',
+        () => {
+            const newTasks = importAnalysis.tasks.map(analysis => ({
+                ...analysis.task,
+                id: generateTaskId(), // *** FIXED: collision-proof id ***
+                createdAt: new Date().toISOString()
+            }));
+
+            tasks = newTasks;
+            saveToHistory(`Overwrite import: ${newTasks.length} tasks replaced all existing tasks`);
+            saveTasks();
+            renderTasks();
+            renderAISummary();
+
+            showToast(`${newTasks.length} tasks imported (all previous tasks replaced)`, 'success');
+            closeImportModal();
+        }
+    );
 }
 
 function handleImportCancel() {
@@ -1922,154 +2393,128 @@ function getDueDateClass(dueDate) {
     return '';
 }
 
-// *** NEW: Quick Export Menu Functions ***
-function showQuickExportMenu() {
-    const menu = document.getElementById('quickExportMenu');
-    if (menu) {
-        menu.style.display = menu.style.display === 'none' ? 'block' : 'none';
-    }
-}
+// *** NEW: Drag and Drop Handlers (table-row reordering in Manual Order view) ***
+let draggedTaskId = null; // Tracks the row being dragged (getData() is unavailable during dragover)
 
-function hideQuickExportMenu() {
-    const menu = document.getElementById('quickExportMenu');
-    if (menu) {
-        menu.style.display = 'none';
-    }
-}
-
-
-// *** NEW: Drag and Drop Handlers ***
 function handleDragStart(event) {
-    const taskCard = event.target.closest('.task-card');
-    // Check if the element is actually draggable
-    if (taskCard.draggable) {
-        event.dataTransfer.setData('text/plain', taskCard.dataset.taskId);
-        event.dataTransfer.effectAllowed = 'move';
-        // Add a slight delay so the browser can capture the drag image
-        setTimeout(() => {
-            taskCard.classList.add('dragging');
-        }, 0);
-    } else {
-        event.preventDefault(); // Don't allow drag
+    const row = event.target.closest('tr.task-row[draggable="true"]');
+    if (!row) {
+        event.preventDefault();
+        return;
     }
+    draggedTaskId = row.dataset.taskId;
+    event.dataTransfer.setData('text/plain', draggedTaskId);
+    event.dataTransfer.effectAllowed = 'move';
+    setTimeout(() => row.classList.add('dragging'), 0);
 }
 
 function handleDragOver(event) {
-    // Only allow dropping on the container or on other draggable (top-level) tasks
-    const taskCard = event.target.closest('.task-card[draggable="true"]');
-    const container = event.target.closest('.tasks-container');
-    
-    if (taskCard || container) {
+    // Only allow dropping on other top-level rows or the table body
+    const row = event.target.closest('tr.task-row[draggable="true"]');
+    const tbody = event.target.closest('#tasksTableBody');
+
+    if (row || tbody) {
         event.preventDefault(); // Necessary to allow drop
         event.dataTransfer.dropEffect = 'move';
+
+        // Visual indicator: highlight the row we would drop onto
+        document.querySelectorAll('.task-row.drop-target')
+            .forEach(el => el.classList.remove('drop-target'));
+        if (row && row.dataset.taskId !== draggedTaskId) {
+            row.classList.add('drop-target');
+        }
     }
 }
 
 async function handleDrop(event) {
     event.preventDefault();
-    const draggedId = event.dataTransfer.getData('text/plain');
+
+    // Clean up drag styling
+    document.querySelectorAll('.task-row.dragging, .task-row.drop-target')
+        .forEach(el => el.classList.remove('dragging', 'drop-target'));
+
+    const draggedId = event.dataTransfer.getData('text/plain') || draggedTaskId;
+    draggedTaskId = null;
+
     const draggedTask = tasks.find(t => t.id === draggedId);
-    
-    // Clean up dragging class
-    const draggingElement = document.querySelector('.task-card.dragging');
-    if (draggingElement) {
-        draggingElement.classList.remove('dragging');
+    if (!draggedTask) return;
+
+    // Find the row we are dropping *on* or *before*
+    const targetRow = event.target.closest('tr.task-row');
+    let targetId = targetRow ? targetRow.dataset.taskId : null;
+
+    // If dropping on a subtask, position relative to its top-level ancestor
+    if (targetId) {
+        let t = tasks.find(x => x.id === targetId);
+        while (t && t.parentId) {
+            t = tasks.find(x => x.id === t.parentId);
+        }
+        targetId = t ? t.id : null;
     }
 
-    if (!draggedTask) return;
-    
-    // Find the card we are dropping *on* or *before*
-    const targetCard = event.target.closest('.task-card[draggable="true"]');
-    let targetOrder = Date.now(); // Default to last if dropped in empty space
-    
+    if (targetId === draggedId) return; // Dropped on itself
+
     // Get the current list of top-level tasks, sorted by order
     const topLevelTasks = tasks
         .filter(t => !t.parentId)
         .sort((a, b) => (a.order || 0) - (b.order || 0));
-    
-    if (targetCard) {
-        const targetId = targetCard.dataset.taskId;
-        if (targetId === draggedId) return; // Dropped on itself
-        
+
+    let targetOrder;
+
+    if (targetId) {
         const targetTask = tasks.find(t => t.id === targetId);
         if (!targetTask) return;
-        
-        const targetIndex = topLevelTasks.findIndex(t => t.id === targetId);
-        
-        // Check if we're dropping in the top half or bottom half of the target card
-        const rect = targetCard.getBoundingClientRect();
-        const isBefore = event.clientY < rect.top + rect.height / 2;
 
-        if (isBefore) {
-            // Drop *before* the target card
-            if (targetIndex === 0) {
-                // Dropped before the first item
-                targetOrder = (targetTask.order || 0) - 1000; // Place it before
-            } else {
-                // Dropped between target and previous
-                const prevTask = topLevelTasks[targetIndex - 1];
-                targetOrder = ((prevTask.order || 0) + (targetTask.order || 0)) / 2;
-            }
+        const targetIndex = topLevelTasks.findIndex(t => t.id === targetId);
+
+        if (targetIndex === -1) {
+            targetOrder = Date.now(); // Fallback: place at the end
         } else {
-            // Drop *after* the target card
-            if (targetIndex === topLevelTasks.length - 1) {
-                // Dropped after the last item
-                targetOrder = (targetTask.order || 0) + 1000; // Place it after
+            // Drop in the top half => before the target, bottom half => after
+            const rect = targetRow.getBoundingClientRect();
+            const isBefore = event.clientY < rect.top + rect.height / 2;
+
+            if (isBefore) {
+                if (targetIndex === 0) {
+                    targetOrder = (targetTask.order || 0) - 1000; // Place before first
+                } else {
+                    const prevTask = topLevelTasks[targetIndex - 1];
+                    targetOrder = ((prevTask.order || 0) + (targetTask.order || 0)) / 2;
+                }
             } else {
-                // Dropped between target and next
-                const nextTask = topLevelTasks[targetIndex + 1];
-                targetOrder = ((targetTask.order || 0) + (nextTask.order || 0)) / 2;
+                if (targetIndex === topLevelTasks.length - 1) {
+                    targetOrder = (targetTask.order || 0) + 1000; // Place after last
+                } else {
+                    const nextTask = topLevelTasks[targetIndex + 1];
+                    targetOrder = ((nextTask.order || 0) + (targetTask.order || 0)) / 2;
+                }
             }
         }
-        
     } else {
         // Dropped in empty space, put at the end
-        if(topLevelTasks.length > 0) {
-            const maxOrder = topLevelTasks[topLevelTasks.length - 1].order || 0;
-            targetOrder = maxOrder + 1000;
-        }
+        targetOrder = topLevelTasks.length > 0
+            ? (topLevelTasks[topLevelTasks.length - 1].order || 0) + 1000
+            : Date.now();
     }
-    
+
     draggedTask.order = targetOrder;
-    
+
+    saveToHistory(`Reordered task: ${draggedTask.title}`);
     // Set sort to manual, save, and re-render
     setSortOption('order'); // This will call renderTasks
     await saveTasks();
     renderTasks();
-// *** NEW: Toggle Subtask Collapse ***
+}
+
+// *** FIXED: Toggle Subtask Collapse — this function was previously declared
+// inside handleDrop(), making it unreachable from the UI. ***
 function toggleSubtaskCollapse(taskId) {
     const task = tasks.find(t => t.id === taskId);
     if (!task) return;
-    
+
     task.collapsed = !task.collapsed;
     saveTasks(); // Save state
     renderTasks(); // Re-render
-}
-
-// *** NEW: Quick Export Menu Functions ***
-function showQuickExportMenu() {
-    const menu = document.getElementById('quickExportMenu');
-    if (menu) {
-        menu.style.display = menu.style.display === 'none' ? 'block' : 'none';
-    }
-}
-
-function hideQuickExportMenu() {
-    const menu = document.getElementById('quickExportMenu');
-    if (menu) {
-        menu.style.display = 'none';
-    }
-}
-
-// *** NEW: Close export menu when clicking outside ***
-document.addEventListener('click', function(event) {
-    const menu = document.getElementById('quickExportMenu');
-    const exportBtn = event.target.closest('button[onclick*="showQuickExportMenu"]');
-    
-    if (menu && menu.style.display === 'block' && !menu.contains(event.target) && !exportBtn) {
-        hideQuickExportMenu();
-    }
-});
 }
 
 
@@ -2100,9 +2545,9 @@ function checkReminders() {
 function showNotification(task) {
     if ('Notification' in window && Notification.permission === 'granted') {
         const options = {
-            body: `Due: ${formatDate(task.dueDate) || 'No due date'}`,
-            icon: 'android-chrome-192x192.png', // Use app icon
-            badge: 'android-chrome-192x192.png' // Use app icon
+            body: `Due: ${formatDateDisplay(task.dueDate) || 'No due date'}`,
+            icon: 'icons/android-chrome-192x192.png', // *** FIXED: was missing the icons/ folder ***
+            badge: 'icons/android-chrome-192x192.png'
         };
         
         navigator.serviceWorker.ready.then(registration => {
@@ -2373,7 +2818,7 @@ function generateAIInsights(tasks) {
     const today = new Date();
     // Fix: This was creating a date at midnight UTC, not local
     const thisWeekStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-    const thisWeekEnd = new Date(thisWeekStart.getTime() + 7 * 24 * 60 * 60 * 1000);
+    const thisWeekEnd = getWeekEnd(); // *** FIXED: calendar week, not rolling 7 days ***
     
     const thisWeek = pending.filter(t => {
         if (!t.dueDate) return false;
@@ -2470,7 +2915,9 @@ function closeSettingsModal() {
 async function saveSettings() {
     settings.defaultCategory = document.getElementById('defaultCategory').value;
     settings.defaultPriority = document.getElementById('defaultPriority').value;
-    settings.defaultReminderHours = parseInt(document.getElementById('defaultReminderHours').value);
+    // *** FIXED: guard against NaN when the field is empty/non-numeric ***
+    const reminderHours = parseInt(document.getElementById('defaultReminderHours').value, 10);
+    settings.defaultReminderHours = isNaN(reminderHours) ? 0 : Math.max(0, reminderHours);
     
     // *** UPDATED: Save to IndexedDB ***
     try {
@@ -2640,12 +3087,84 @@ function exportToPDF() {
     showToast(`Tasks exported to ${filename}`, 'success');
 }
 
+// *** FIXED: this was a stub that did nothing when clicked. Google Calendar
+// has no offline API, so the standard way to export is an .ics file, which
+// Google Calendar imports via Settings -> Import & export. ***
 function exportToGoogleCalendar() {
-    // ... (function is unchanged) ...
+    const withDue = tasks.filter(t => t.dueDate && !isNaN(new Date(t.dueDate).getTime()));
+
+    if (withDue.length === 0) {
+        showToast('No tasks with due dates to export.', 'info');
+        return;
+    }
+
+    const dtstamp = formatICSDate(new Date());
+    const lines = [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'PRODID:-//TaskMaster Pro//To-Do List//EN',
+        'CALSCALE:GREGORIAN',
+        'METHOD:PUBLISH',
+        'X-WR-CALNAME:TaskMaster Pro'
+    ];
+
+    withDue.forEach(task => {
+        const start = toICSDateTime(task.dueDate);
+        if (!start) return;
+
+        lines.push('BEGIN:VEVENT');
+        lines.push(`UID:${escapeICS(String(task.id))}@taskmasterpro`);
+        lines.push(`DTSTAMP:${dtstamp}`);
+        lines.push(`DTSTART:${start}`); // floating local time
+        lines.push(`SUMMARY:${escapeICS((task.completed ? '\u2713 ' : '') + task.title)}`);
+        if (task.description) {
+            lines.push(`DESCRIPTION:${escapeICS(task.description)}`);
+        }
+        if (task.category) {
+            lines.push(`CATEGORIES:${escapeICS(String(task.category).toUpperCase())}`);
+        }
+        lines.push(`STATUS:${task.completed ? 'COMPLETED' : 'CONFIRMED'}`);
+
+        // Reminder -> VALARM as a duration before the due time
+        if (task.reminder && !task.completed) {
+            const dueMs = new Date(task.dueDate).getTime();
+            const remMs = new Date(task.reminder).getTime();
+            const diff = dueMs - remMs;
+            if (!isNaN(remMs) && diff > 0) {
+                const totalMins = Math.round(diff / 60000);
+                const h = Math.floor(totalMins / 60);
+                const m = totalMins % 60;
+                const durParts = [];
+                if (h) durParts.push(`${h}H`);
+                if (m || !h) durParts.push(`${m}M`);
+                lines.push('BEGIN:VALARM');
+                lines.push('ACTION:DISPLAY');
+                lines.push(`DESCRIPTION:${escapeICS('Reminder: ' + task.title)}`);
+                lines.push(`TRIGGER:-PT${durParts.join('')}`);
+                lines.push('END:VALARM');
+            }
+        }
+
+        lines.push('END:VEVENT');
+    });
+
+    lines.push('END:VCALENDAR');
+
+    // ICS requires CRLF line endings
+    const content = lines.join('\r\n');
+    const filename = getTimestampedFilename('taskmaster-calendar', 'ics');
+    downloadFile(content, filename, 'text/calendar;charset=utf-8');
+    showToast(
+        `Exported ${withDue.length} task(s) to ${filename}. In Google Calendar: Settings \u2192 Import & export \u2192 Import.`,
+        'success'
+    );
 }
 
-function isDuplicate(newTask, existingTask) {
-    // ... (function is unchanged) ...
+/** 'YYYY-MM-DDTHH:mm' (local) -> ICS floating datetime 'YYYYMMDDTHHMMSS'. */
+function toICSDateTime(dateString) {
+    const d = new Date(dateString);
+    if (isNaN(d.getTime())) return null;
+    return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}T${pad2(d.getHours())}${pad2(d.getMinutes())}00`;
 }
 
 // *** NEW: Functions for Import Options Modal ***
@@ -2780,8 +3299,13 @@ function escapeCSV(text) {
 }
 
 function escapeICS(text) {
-    if (!text) return '';
-    return String(text).replace(/\n/g, '\\n').replace(/,/g, '\\,').replace(/;/g, '\\;');
+    if (!text && typeof text !== 'boolean' && typeof text !== 'number') return '';
+    // *** FIXED: escape backslashes first, otherwise earlier escapes get doubled ***
+    return String(text)
+        .replace(/\\/g, '\\\\')
+        .replace(/;/g, '\\;')
+        .replace(/,/g, '\\,')
+        .replace(/\r?\n/g, '\\n');
 }
 
 function capitalize(text) {
@@ -2817,6 +3341,444 @@ function formatDate(dateString) {
     } catch (e) {
         console.error("Error formatting date:", dateString, e);
         return dateString;
+    }
+}
+
+// ===========================================================================
+// *** NEW: AD / BS (Bikram Sambat) DATE SYSTEM ***
+// ===========================================================================
+// Storage is always the AD 'YYYY-MM-DDTHH:mm' format that <input
+// datetime-local> uses, so nothing else in the app (sorting, filters,
+// recurring math, exports) has to change. The BS picker is a conversion
+// layer on top, powered by bs-calendar.js (BS 2000-2199 / AD 1943-2143).
+
+const DATE_FIELD_CONFIG = {
+    due: {
+        adInput: 'taskDueDate',
+        bsYear: 'taskDueDateBsYear',
+        bsMonth: 'taskDueDateBsMonth',
+        bsDay: 'taskDueDateBsDay',
+        bsTime: 'taskDueDateBsTime',
+        adWrap: 'dueDateADWrap',
+        bsWrap: 'dueDateBSWrap',
+        hint: 'dueDateConvertHint'
+    },
+    reminder: {
+        adInput: 'taskReminder',
+        bsYear: 'taskReminderBsYear',
+        bsMonth: 'taskReminderBsMonth',
+        bsDay: 'taskReminderBsDay',
+        bsTime: 'taskReminderBsTime',
+        adWrap: 'reminderDateADWrap',
+        bsWrap: 'reminderDateBSWrap',
+        hint: 'reminderDateConvertHint'
+    }
+};
+
+function pad2(n) {
+    return String(n).padStart(2, '0');
+}
+
+/** True when the form should be showing BS pickers. */
+function isBSDisplay() {
+    return settings.dateSystem === 'BS';
+}
+
+/** Build the year/month/day <select> options for one BS date field. */
+function populateBsSelects(target, opts) {
+    opts = opts || {};
+    const cfg = DATE_FIELD_CONFIG[target];
+    if (!cfg) return;
+    const yearSel = document.getElementById(cfg.bsYear);
+    const monthSel = document.getElementById(cfg.bsMonth);
+    const daySel = document.getElementById(cfg.bsDay);
+    const timeInp = document.getElementById(cfg.bsTime);
+    if (!yearSel || !monthSel || !daySel) return;
+
+    const curYear = opts.year != null ? String(opts.year) : '';
+    const curMonth = opts.month != null ? String(opts.month) : '';
+    const curDay = opts.day != null ? String(opts.day) : '';
+    const curTime = opts.time != null ? String(opts.time) : '';
+
+    // Year list (descending so the current year is near the top)
+    let yHtml = '<option value="">\u2014 No date \u2014</option>';
+    for (let y = BS_CALENDAR.END_YEAR; y >= BS_CALENDAR.START_YEAR; y--) {
+        yHtml += `<option value="${y}"${String(y) === curYear ? ' selected' : ''}>${y} BS</option>`;
+    }
+    yearSel.innerHTML = yHtml;
+
+    // Month list with English + Nepali names
+    let mHtml = '';
+    for (let m = 1; m <= 12; m++) {
+        mHtml += `<option value="${m}"${String(m) === curMonth ? ' selected' : ''}>` +
+                 `${BS_CALENDAR.MONTHS_EN[m - 1]} (${BS_CALENDAR.MONTHS_NE[m - 1]})</option>`;
+    }
+    monthSel.innerHTML = mHtml;
+
+    const hasYear = !!curYear;
+    monthSel.disabled = !hasYear;
+    if (timeInp) timeInp.disabled = !hasYear;
+    yearSel.dataset.prevYear = curYear;
+
+    refreshBsDayOptions(target, curYear, curMonth, curDay);
+
+    if (timeInp) timeInp.value = hasYear ? curTime : '';
+}
+
+/** Rebuild the day <select> for a given BS year/month, clamping the day. */
+function refreshBsDayOptions(target, year, month, day) {
+    const cfg = DATE_FIELD_CONFIG[target];
+    const daySel = document.getElementById(cfg.bsDay);
+    if (!daySel) return;
+
+    const y = parseInt(year, 10);
+    const m = parseInt(month, 10);
+    if (!y || !m) {
+        daySel.innerHTML = '<option value="">\u2013</option>';
+        daySel.disabled = true;
+        return;
+    }
+
+    const daysInMonth = bsDaysInMonth(y, m);
+    const requested = parseInt(day, 10);
+    const selected = (requested >= 1 && requested <= daysInMonth) ? requested : 1;
+
+    let html = '';
+    for (let d = 1; d <= daysInMonth; d++) {
+        html += `<option value="${d}"${d === selected ? ' selected' : ''}>${d}</option>`;
+    }
+    daySel.innerHTML = html;
+    daySel.disabled = false;
+}
+
+/**
+ * Read a date field as an AD 'YYYY-MM-DDTHH:mm' string (or null), from
+ * whichever input (AD or BS) is currently visible.
+ */
+function readDateFieldValue(target) {
+    const cfg = DATE_FIELD_CONFIG[target];
+    if (!cfg) return null;
+
+    if (!isBSDisplay()) {
+        const el = document.getElementById(cfg.adInput);
+        return el && el.value ? el.value : null;
+    }
+
+    const yearSel = document.getElementById(cfg.bsYear);
+    const monthSel = document.getElementById(cfg.bsMonth);
+    const daySel = document.getElementById(cfg.bsDay);
+    const timeInp = document.getElementById(cfg.bsTime);
+    const y = parseInt(yearSel.value, 10);
+    const m = parseInt(monthSel.value, 10);
+    const d = parseInt(daySel.value, 10);
+    if (!y || !m || !d) return null;
+
+    const ad = bsToAD(y, m, d);
+    if (!ad) return null;
+    const time = timeInp && timeInp.value ? timeInp.value : '00:00';
+    return `${ad}T${time}`;
+}
+
+/**
+ * Write an AD 'YYYY-MM-DDTHH:mm' string (or null/'' to clear) into BOTH the
+ * AD input and the BS selects, so toggling systems never loses the value.
+ */
+function writeDateFieldValue(target, value) {
+    const cfg = DATE_FIELD_CONFIG[target];
+    if (!cfg) return;
+    const adInput = document.getElementById(cfg.adInput);
+    if (adInput) adInput.value = value || '';
+
+    if (!value) {
+        populateBsSelects(target, {});
+        return;
+    }
+
+    const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}:\d{2}))?/.exec(String(value));
+    if (!m) {
+        populateBsSelects(target, {});
+        return;
+    }
+
+    const bs = adToBS(`${m[1]}-${m[2]}-${m[3]}`);
+    if (!bs) {
+        // Outside the covered BS range: leave the BS picker empty (the hint
+        // under the AD input warns about this).
+        populateBsSelects(target, {});
+        return;
+    }
+    populateBsSelects(target, { year: bs.year, month: bs.month, day: bs.day, time: m[4] || '' });
+}
+
+/** Show/hide the AD vs BS input wrappers and sync the toggle buttons. */
+function applyDateSystemVisibility() {
+    const bsOn = isBSDisplay();
+    Object.keys(DATE_FIELD_CONFIG).forEach(target => {
+        const cfg = DATE_FIELD_CONFIG[target];
+        const adWrap = document.getElementById(cfg.adWrap);
+        const bsWrap = document.getElementById(cfg.bsWrap);
+        if (adWrap) adWrap.classList.toggle('hidden', bsOn);
+        if (bsWrap) bsWrap.classList.toggle('hidden', !bsOn);
+    });
+    document.querySelectorAll('.cal-sys-btn').forEach(btn => {
+        const active = btn.dataset.sys === (bsOn ? 'BS' : 'AD');
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+}
+
+/** Update the small conversion hint shown under a date field. */
+function updateDateHint(target) {
+    const cfg = DATE_FIELD_CONFIG[target];
+    const hint = document.getElementById(cfg.hint);
+    if (!hint) return;
+
+    const val = readDateFieldValue(target);
+    if (!val) {
+        hint.textContent = '';
+        hint.classList.remove('warning');
+        return;
+    }
+
+    if (isBSDisplay()) {
+        const d = new Date(val);
+        const weekday = isNaN(d.getTime()) ? '' : d.toLocaleDateString([], { weekday: 'long' }) + ' \u00b7 ';
+        hint.textContent = `AD: ${val.slice(0, 10)} \u00b7 ${weekday}${val.slice(11)}`;
+        hint.classList.remove('warning');
+    } else {
+        const bs = adToBS(val);
+        if (bs) {
+            hint.textContent = `BS: ${formatBSDate(bs)}`;
+            hint.classList.remove('warning');
+        } else {
+            hint.textContent = 'Outside the BS calendar range (1943\u20132143) \u2014 cannot switch to BS';
+            hint.classList.add('warning');
+        }
+    }
+}
+
+/** Called when any BS <select>/time input changes. */
+function onBsSelectChange(target) {
+    const cfg = DATE_FIELD_CONFIG[target];
+    const yearSel = document.getElementById(cfg.bsYear);
+    const monthSel = document.getElementById(cfg.bsMonth);
+    const daySel = document.getElementById(cfg.bsDay);
+    const timeInp = document.getElementById(cfg.bsTime);
+
+    const yVal = yearSel.value;
+    const yearJustChosen = !yearSel.dataset.prevYear && !!yVal;
+    yearSel.dataset.prevYear = yVal;
+
+    if (!yVal) {
+        monthSel.disabled = true;
+        monthSel.value = '';
+        if (timeInp) {
+            timeInp.disabled = true;
+            timeInp.value = '';
+        }
+        refreshBsDayOptions(target, '', '', '');
+        updateDateHint(target);
+        if (target === 'reminder') {
+            const remInput = document.getElementById('taskReminder');
+            if (remInput) remInput.dataset.touched = '1';
+        }
+        if (target === 'due') maybeAutoFillReminder();
+        return;
+    }
+
+    monthSel.disabled = false;
+    if (timeInp) timeInp.disabled = false;
+
+    if (yearJustChosen && !monthSel.value) {
+        // First pick: default to today's BS date when the year matches,
+        // otherwise Baishakh 1.
+        const todayBS = adToBS(new Date());
+        if (todayBS && todayBS.year === parseInt(yVal, 10)) {
+            monthSel.value = String(todayBS.month);
+            refreshBsDayOptions(target, yVal, monthSel.value, String(todayBS.day));
+        } else {
+            monthSel.value = '1';
+            refreshBsDayOptions(target, yVal, '1', '1');
+        }
+    } else {
+        refreshBsDayOptions(target, yVal, monthSel.value, daySel.value);
+    }
+
+    if (timeInp && !timeInp.value) timeInp.value = '09:00';
+
+    updateDateHint(target);
+    if (target === 'reminder') {
+        const remInput = document.getElementById('taskReminder');
+        if (remInput) remInput.dataset.touched = '1'; // user owns this field now
+    }
+    if (target === 'due') maybeAutoFillReminder();
+}
+
+/**
+ * Switch both date fields between AD and BS, converting the current values
+ * so nothing is lost, and persist the preference.
+ */
+function setDateSystem(sys) {
+    if (sys !== 'AD' && sys !== 'BS') return;
+
+    // Read values from the inputs that are visible RIGHT NOW (before swap)
+    const dueVal = readDateFieldValue('due');
+    const remVal = readDateFieldValue('reminder');
+
+    settings.dateSystem = sys;
+    applyDateSystemVisibility();
+
+    writeDateFieldValue('due', dueVal);
+    writeDateFieldValue('reminder', remVal);
+
+    updateDateHint('due');
+    updateDateHint('reminder');
+
+    if (sys === 'BS') {
+        if (dueVal && !readDateFieldValue('due')) {
+            showToast('The due date is outside the BS calendar range (1943\u20132143)', 'info');
+        }
+        if (remVal && !readDateFieldValue('reminder')) {
+            showToast('The reminder is outside the BS calendar range (1943\u20132143)', 'info');
+        }
+    }
+
+    // Persist preference (same store the settings modal uses)
+    if (db) {
+        db.put(SETTINGS_STORE, settings).catch(e => console.warn('Could not save date system:', e));
+    }
+
+    // Due dates in the task list follow the same preference
+    renderTasks();
+}
+
+/** Clear one date field (both AD and BS inputs). */
+function clearDateField(target) {
+    writeDateFieldValue(target, '');
+    updateDateHint(target);
+}
+
+/** Quick-set chips (Today / Tomorrow / +1 week) for the due date. */
+function quickSetDueDate(daysFromToday) {
+    const d = new Date();
+    d.setDate(d.getDate() + daysFromToday);
+    const iso = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    const cur = readDateFieldValue('due');
+    const time = cur && cur.includes('T') ? cur.slice(11, 16) : '09:00';
+    writeDateFieldValue('due', `${iso}T${time}`);
+    updateDateHint('due');
+    maybeAutoFillReminder();
+}
+
+/**
+ * Default-reminder feature: when the user sets a due date and hasn't touched
+ * the reminder field, pre-fill it with defaultReminderHours before the due
+ * time. The flag on the input means "the user owns this field" and stops
+ * auto-filling for the rest of the modal session.
+ */
+function maybeAutoFillReminder() {
+    const remInput = document.getElementById('taskReminder');
+    if (!remInput) return;
+    if (remInput.dataset.touched === '1') return;          // user edited it
+    if (!settings.defaultReminderHours) return;            // feature disabled
+    const dueVal = readDateFieldValue('due');
+    if (!dueVal) return;
+
+    const remVal = readDateFieldValue('reminder');
+    const alreadyAuto = remInput.dataset.auto === '1';
+    // An existing reminder that the user loaded (edit) or typed is left alone;
+    // one this function created earlier keeps tracking the due date.
+    if (remVal && !alreadyAuto) return;
+
+    const due = new Date(dueVal);
+    if (isNaN(due.getTime())) return;
+    const rem = new Date(due.getTime() - settings.defaultReminderHours * 3600000);
+    writeDateFieldValue(
+        'reminder',
+        `${rem.getFullYear()}-${pad2(rem.getMonth() + 1)}-${pad2(rem.getDate())}T${pad2(rem.getHours())}:${pad2(rem.getMinutes())}`
+    );
+    remInput.dataset.auto = '1';
+    updateDateHint('reminder');
+}
+
+/**
+ * Reset both date fields and sync the AD/BS UI. Called whenever the task
+ * modal opens (new task, edit, subtask).
+ */
+function prepareDateInputs() {
+    applyDateSystemVisibility();
+    // Start from a clean slate (otherwise a previous edit's BS values linger)
+    populateBsSelects('due', {});
+    populateBsSelects('reminder', {});
+    ['due', 'reminder'].forEach(target => {
+        const remInput = document.getElementById(DATE_FIELD_CONFIG[target].adInput);
+        if (remInput) {
+            remInput.dataset.touched = '';
+            remInput.dataset.auto = '';
+        }
+    });
+    updateDateHint('due');
+    updateDateHint('reminder');
+}
+
+/** Read a date field for a datetime-local <input>, for AD mode wiring. */
+function wireDateInputEvents() {
+    ['due', 'reminder'].forEach(target => {
+        const cfg = DATE_FIELD_CONFIG[target];
+        const adInput = document.getElementById(cfg.adInput);
+        if (adInput) {
+            adInput.addEventListener('input', () => updateDateHint(target));
+            adInput.addEventListener('change', () => {
+                updateDateHint(target);
+                if (target === 'reminder') adInput.dataset.touched = '1';
+                if (target === 'due') maybeAutoFillReminder();
+            });
+        }
+        const timeInp = document.getElementById(cfg.bsTime);
+        if (timeInp) {
+            timeInp.addEventListener('change', () => {
+                updateDateHint(target);
+                if (target === 'reminder') {
+                    const remInput = document.getElementById('taskReminder');
+                    if (remInput) remInput.dataset.touched = '1';
+                }
+                if (target === 'due') maybeAutoFillReminder();
+            });
+        }
+    });
+}
+
+/**
+ * Format a due date for display, honouring the AD/BS preference
+ * (used by the task table and reminder notifications).
+ */
+function formatDateDisplay(dateString) {
+    if (!dateString) return '';
+    if (!isBSDisplay()) return formatDate(dateString);
+    try {
+        const date = new Date(dateString);
+        if (isNaN(date.getTime())) return formatDate(dateString);
+        const bs = adToBS(date);
+        if (!bs) return formatDate(dateString);
+        return `${BS_CALENDAR.MONTHS_EN[bs.month - 1]} ${bs.day}, ${bs.year} \u00b7 ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+    } catch (e) {
+        return formatDate(dateString);
+    }
+}
+
+/** The "other" calendar's text for a date (used as a hover tooltip). */
+function formatDateAlt(dateString) {
+    if (!dateString) return '';
+    try {
+        const date = new Date(dateString);
+        if (isNaN(date.getTime())) return '';
+        if (isBSDisplay()) {
+            return `AD: ${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+        }
+        const bs = adToBS(date);
+        return bs ? `BS: ${formatBSDate(bs)}` : '';
+    } catch (e) {
+        return '';
     }
 }
 
@@ -2942,8 +3904,8 @@ function closeConfirmModal() {
 function showAbout() {
     showInfoModal(
         '<i class="fas fa-check-circle"></i> About TaskMaster Pro',
-        `<p><strong>Version: 1.3 (Pro Features)</strong></p>
-         <p>A comprehensive task management application with subtasks, drag-and-drop, search, and persistent IndexedDB storage.</p>
+        `<p><strong>Version: 1.4 (Pro Features)</strong></p>
+         <p>A comprehensive task management application with subtasks, drag-and-drop, search, AD/BS (Bikram Sambat) dates, and persistent IndexedDB storage.</p>
          <p>Developed with ❤️ by <strong>Santosh Phuyal</strong></p>
          <p style="font-size: 0.875rem; color: var(--text-secondary); margin-top: 1rem;">
             Note: While PIN protection hides your tasks, all data is stored unencrypted in your browser.
@@ -2956,12 +3918,16 @@ function showHelp() {
         '<i class="fas fa-question-circle"></i> Help',
         `<ul style="list-style-position: inside; padding-left: 1rem;">
             <li><strong>Search:</strong> Use the search bar to find tasks by title, description, or tags.</li>
-            <li><strong>Subtasks:</strong> Click the <i class="fas fa-plus-circle"></i> icon on a task to add a subtask.</li>
-            <li><strong>Drag & Drop:</strong> In the 'Manual Order' sort view, you can drag and drop top-level tasks to reorder them.</li>
+            <li><strong>Smart Quick Entry:</strong> Type naturally in the quick bar — e.g. <code>"Report tomorrow 5pm !high #work @office every week"</code> or <code>"Project X &gt; write outline"</code> to create a subtask. A live preview shows how your text is parsed before you press Enter.</li>
+            <li><strong>Subtasks:</strong> Click the <i class="fas fa-plus-circle"></i> icon on a task to add a subtask. Use the chevron to collapse/expand subtasks.</li>
+            <li><strong>AD / BS Dates:</strong> Toggle any due date or reminder between AD (Gregorian) and BS (Bikram Sambat). Your choice is remembered, and the task list follows it.</li>
+            <li><strong>Drag & Drop:</strong> In the 'Manual Order' sort view, drag top-level tasks to reorder them.</li>
             <li><strong>Filters:</strong> Use the tabs or your browser's back/forward buttons to change filters.</li>
-            <li><strong>Storage:</strong> Your data is now saved securely in your browser's IndexedDB.</li>
-            <li><strong>Bulk Delete:</strong> Use the leftmost checkbox on each task to select multiple items, then click **Delete Selected**.</li>
+            <li><strong>Storage:</strong> Your data is saved securely in your browser's IndexedDB.</li>
+            <li><strong>Bulk Delete:</strong> Use the leftmost checkbox on each task to select multiple items, then click <strong>Delete Selected</strong>.</li>
+            <li><strong>Undo / Redo:</strong> Ctrl+Z and Ctrl+Y work for adds, edits, completions, deletions and reordering.</li>
             <li><strong>Complete Task:</strong> Click the inner checkbox. Completed recurring tasks will generate their next occurrence.</li>
+            <li><strong>Google Calendar:</strong> Settings → Export to Google Calendar downloads an .ics file you can import into Google Calendar.</li>
          </ul>`
     );
 }

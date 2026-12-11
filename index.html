@@ -46,7 +46,7 @@
                         <button class="icon-btn" onclick="showInsights()" title="Full Insights Report" aria-label="Full Insights Report">
                             <i class="fas fa-chart-line"></i>
                         </button>
-                        <button class="icon-btn" onclick="showQuickExportMenu()" title="Quick Export" aria-label="Quick Export">
+                        <button class="icon-btn" onclick="showQuickExportMenu(event)" title="Quick Export" aria-label="Quick Export">
                             <i class="fas fa-file-export"></i>
                         </button>
                         <button class="icon-btn" onclick="document.getElementById('quickImportFile').click()" title="Quick Import" aria-label="Quick Import">
@@ -64,7 +64,6 @@
 
                     </div>
                 </div>
-            </div>
         </header>
 
         <!-- Quick Export Menu (Hidden by default) -->
@@ -97,8 +96,10 @@
                 <input type="text"
                        id="quickTaskInput"
                        class="quick-task-input"
-                       placeholder="Quick add a task... (Press Enter)"
-                       aria-label="Quick add task">
+                       placeholder='Quick add... "Report tomorrow 5pm !high #work"'
+                       aria-label="Quick add task"
+                       autocomplete="off"
+                       aria-describedby="quickEntrySyntax">
                 <button onclick="quickAddTask()" class="btn-quick-add" aria-label="Add task">
                     <i class="fas fa-plus"></i> Quick Add
                 </button>
@@ -106,9 +107,14 @@
                     <i class="fas fa-edit"></i> Advanced
                 </button>
             </div>
+            <!-- Live smart-entry preview: shows how the text will be parsed -->
+            <div id="quickEntryPreview" class="quick-entry-preview" aria-live="polite"></div>
+            <div id="quickEntrySyntax" class="quick-entry-syntax">
+                Smart entry: <code>tomorrow 5pm</code> · <code>in 2 hours</code> · <code>dec 25</code> ·
+                <code>!high</code> · <code>#tag</code> · <code>@office</code> · <code>every week</code> ·
+                <code>Parent task &gt; subtask</code>
+            </div>
         </div>
-
-        </section>
 
         <section class="filter-section">
             <div class="container">
@@ -223,6 +229,17 @@
             </button>
         </div>
 
+        <!-- AI Insights Summary (rendered by renderAISummary) -->
+        <section class="ai-summary-section">
+            <div class="ai-summary-header">
+                <h3><i class="fas fa-lightbulb"></i> AI Insights Summary</h3>
+                <button id="toggleSummaryBtn" class="icon-btn" title="Hide Insights" aria-label="Toggle insights summary" aria-expanded="true">
+                    <i class="fas fa-chevron-up"></i>
+                </button>
+            </div>
+            <div id="aiSummaryContent" class="ai-summary-content"></div>
+        </section>
+
         <!-- Page Size Selector and Undo/Redo Controls -->
         <div class="controls-top-container">
             <div class="controls-left">
@@ -279,7 +296,7 @@
                         <thead>
                             <tr>
                                 <th class="checkbox-column">
-                                    <input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll(event)">
+                                    <input type="checkbox" id="selectAllCheckboxHeader" onchange="toggleSelectAll(event)" aria-label="Select all tasks on this page">
                                 </th>
                                 <th class="title-column">Task</th>
                                 <th class="category-column">Category</th>
@@ -315,6 +332,7 @@
                 </div>
 
             </div>
+        </section>
 
         <section class="tasks-section">
 
@@ -362,14 +380,61 @@
                     </div>
 
                     <div class="form-row">
-                        <div class="form-group">
-                            <label for="taskDueDate">Due Date</label>
-                            <input type="datetime-local" id="taskDueDate" class="form-control">
+                        <div class="form-group date-form-group">
+                            <div class="date-label-row">
+                                <label for="taskDueDate">Due Date</label>
+                                <div class="date-system-toggle" role="group" aria-label="Date system for due date">
+                                    <button type="button" class="cal-sys-btn active" data-sys="AD" aria-pressed="true" onclick="setDateSystem('AD')" title="Gregorian (AD) date">AD</button>
+                                    <button type="button" class="cal-sys-btn" data-sys="BS" aria-pressed="false" onclick="setDateSystem('BS')" title="Bikram Sambat (BS) date">BS</button>
+                                </div>
+                            </div>
+
+                            <div id="dueDateADWrap" class="date-input-wrap">
+                                <input type="datetime-local" id="taskDueDate" class="form-control">
+                            </div>
+
+                            <div id="dueDateBSWrap" class="date-input-wrap bs-date-fields hidden">
+                                <select id="taskDueDateBsYear" class="form-control bs-year" aria-label="BS year" onchange="onBsSelectChange('due')"></select>
+                                <select id="taskDueDateBsMonth" class="form-control bs-month" aria-label="BS month" onchange="onBsSelectChange('due')"></select>
+                                <div class="bs-day-time-row">
+                                    <select id="taskDueDateBsDay" class="form-control bs-day" aria-label="BS day" onchange="onBsSelectChange('due')"></select>
+                                    <input type="time" id="taskDueDateBsTime" class="form-control bs-time" aria-label="Due time">
+                                </div>
+                            </div>
+
+                            <div class="date-convert-hint" id="dueDateConvertHint" aria-live="polite"></div>
+
+                            <div class="date-quick-chips" role="group" aria-label="Quick due dates">
+                                <button type="button" class="date-chip" onclick="quickSetDueDate(0)">Today</button>
+                                <button type="button" class="date-chip" onclick="quickSetDueDate(1)">Tomorrow</button>
+                                <button type="button" class="date-chip" onclick="quickSetDueDate(7)">+1 week</button>
+                                <button type="button" class="date-chip date-chip-clear" onclick="clearDateField('due')" title="Clear due date" aria-label="Clear due date">&#10005;</button>
+                            </div>
                         </div>
 
-                        <div class="form-group">
-                            <label for="taskReminder">Reminder</label>
-                            <input type="datetime-local" id="taskReminder" class="form-control">
+                        <div class="form-group date-form-group">
+                            <div class="date-label-row">
+                                <label for="taskReminder">Reminder</label>
+                                <div class="date-system-toggle" role="group" aria-label="Date system for reminder">
+                                    <button type="button" class="cal-sys-btn active" data-sys="AD" aria-pressed="true" onclick="setDateSystem('AD')" title="Gregorian (AD) date">AD</button>
+                                    <button type="button" class="cal-sys-btn" data-sys="BS" aria-pressed="false" onclick="setDateSystem('BS')" title="Bikram Sambat (BS) date">BS</button>
+                                </div>
+                            </div>
+
+                            <div id="reminderDateADWrap" class="date-input-wrap">
+                                <input type="datetime-local" id="taskReminder" class="form-control">
+                            </div>
+
+                            <div id="reminderDateBSWrap" class="date-input-wrap bs-date-fields hidden">
+                                <select id="taskReminderBsYear" class="form-control bs-year" aria-label="BS year" onchange="onBsSelectChange('reminder')"></select>
+                                <select id="taskReminderBsMonth" class="form-control bs-month" aria-label="BS month" onchange="onBsSelectChange('reminder')"></select>
+                                <div class="bs-day-time-row">
+                                    <select id="taskReminderBsDay" class="form-control bs-day" aria-label="BS day" onchange="onBsSelectChange('reminder')"></select>
+                                    <input type="time" id="taskReminderBsTime" class="form-control bs-time" aria-label="Reminder time">
+                                </div>
+                            </div>
+
+                            <div class="date-convert-hint" id="reminderDateConvertHint" aria-live="polite"></div>
                         </div>
                     </div>
 
@@ -491,7 +556,7 @@
                             <i class="fas fa-file-pdf"></i> Export to PDF
                         </button>
                         <button onclick="exportToGoogleCalendar()" class="btn btn-secondary">
-                            <i class="fab fa-google"></i> Export to Google Calendar
+                            <i class="fab fa-google"></i> Export to Google Calendar (.ics)
                         </button>
                         
                         <div class="import-section">
@@ -528,7 +593,7 @@
                             <div class="stat-item">
                                 <i class="fas fa-tasks"></i>
                                 <span class="stat-label">Total Tasks:</span>
-                                <span class="stat-value" id="totalTasks">0</span>
+                                <span class="stat-value" id="importTotalTasks">0</span>
                             </div>
                             <div class="stat-item">
                                 <i class="fas fa-plus-circle"></i>
@@ -600,6 +665,11 @@
                                 <i class="fas fa-exclamation-circle"></i> This cannot be undone.
                             </span>
                         </button>
+                        <button class="import-option-btn cancel-btn" onclick="handleImportCancel()">
+                            <i class="fas fa-ban option-icon" style="color: #64748b;"></i>
+                            <span class="option-title">Cancel</span>
+                            <span class="option-desc">Do not import anything and close this dialog.</span>
+                        </button>
                     </div>
 
                     <div class="duplicate-resolution-options">
@@ -623,19 +693,11 @@
                             </label>
                         </div>
                     </div>
-                        </button>
-
-                        <button class="import-option-btn cancel-btn" onclick="handleImportCancel()">
-                            <i class="fas fa-ban option-icon" style="color: #64748b;"></i>
-                            <span class="option-title">Cancel</span>
-                            <span class="option-desc">Do not import anything and close this dialog.</span>
-                        </button>
-                        
-                    </div>
                 </div>
             </div>
         </div>
 
+        </section>
 
         <footer class="footer">
             <div class="container">
@@ -654,7 +716,8 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/idb@7/build/umd.js"></script>
-    <script src="app.js?v=5.3"></script>
+    <script src="bs-calendar.js?v=1.0"></script>
+    <script src="app.js?v=6.0"></script>
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {
