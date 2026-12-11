@@ -2999,3 +2999,169 @@ form {
         padding: 0.85rem;
     }
 }
+
+
+/* ===========================================================================
+   AD / BS (Bikram Sambat) date inputs  -- new in v1.4
+   =========================================================================== */
+.date-label-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 0.35rem;
+}
+
+.date-label-row label {
+    margin: 0;
+}
+
+.date-system-toggle {
+    display: inline-flex;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--light-color);
+    flex-shrink: 0;
+}
+
+.cal-sys-btn {
+    border: none;
+    background: transparent;
+    padding: 0.15rem 0.6rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: var(--transition);
+}
+
+.cal-sys-btn:hover {
+    color: var(--primary-color);
+}
+
+.cal-sys-btn.active {
+    background: var(--primary-color);
+    color: #fff;
+}
+
+.cal-sys-btn:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: -2px;
+}
+
+.date-input-wrap {
+    display: block;
+}
+
+.bs-date-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+}
+
+.bs-date-fields .bs-year,
+.bs-date-fields .bs-month {
+    width: 100%;
+}
+
+.bs-day-time-row {
+    display: flex;
+    gap: 0.4rem;
+}
+
+.bs-day-time-row .bs-day {
+    flex: 0 0 96px;
+}
+
+.bs-day-time-row .bs-time {
+    flex: 1;
+    min-width: 0;
+}
+
+.date-convert-hint {
+    min-height: 1.1rem;
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    margin-top: 0.3rem;
+}
+
+.date-convert-hint.warning {
+    color: var(--danger-color);
+}
+
+.date-quick-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin-top: 0.35rem;
+}
+
+.date-chip {
+    border: 1px solid var(--border-color);
+    background: var(--light-color);
+    color: var(--text-secondary);
+    border-radius: 999px;
+    font-size: 0.72rem;
+    padding: 0.2rem 0.6rem;
+    cursor: pointer;
+    transition: var(--transition);
+}
+
+.date-chip:hover {
+    background: var(--primary-color);
+    color: #fff;
+    border-color: var(--primary-color);
+}
+
+.date-chip-clear {
+    margin-left: auto;
+    padding: 0.2rem 0.5rem;
+}
+
+/* ===========================================================================
+   Drag & drop row reordering (Manual Order view)  -- fixed in v1.4
+   =========================================================================== */
+.task-row[draggable="true"] {
+    cursor: grab;
+}
+
+.task-row[draggable="true"]:active {
+    cursor: grabbing;
+}
+
+.task-row.dragging {
+    opacity: 0.45;
+}
+
+.task-row.drop-target {
+    box-shadow: inset 0 3px 0 -1px var(--primary-color);
+}
+
+/* ===========================================================================
+   Subtask collapse / expand chevron  -- fixed in v1.4
+   =========================================================================== */
+.collapse-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    width: 20px;
+    min-width: 20px;
+    padding: 0;
+    font-size: 0.7rem;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: var(--transition);
+}
+
+.collapse-btn:hover {
+    color: var(--primary-color);
+}
+
+/* The AI summary sits in normal flow (the original -1rem pull-up assumed it
+   was placed directly under the header). */
+section.ai-summary-section {
+    margin: 0 auto 1rem;
+}
